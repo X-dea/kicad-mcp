@@ -1,0 +1,29 @@
+[package]
+name = "kicad-ipc-client"
+description = "Native Rust client for the KiCad IPC API with no-retry NNG REQ0 transport and headless server support."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["kicad", "ipc", "eda", "pcb", "cad"]
+categories = ["api-bindings", "development-tools", "hardware-support"]
+readme = "README.md"
+
+[dependencies]
+kicad-ipc-proto = { workspace = true }
+
+nng = { workspace = true }
+prost = { workspace = true }
+prost-reflect = { workspace = true }
+prost-types = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-spawn = { workspace = true }
+
+[lints]
+workspace = true

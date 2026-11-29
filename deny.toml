@@ -1,0 +1,82 @@
+# cargo-deny configuration.
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+# Permissive licenses accepted for third-party dependencies.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+# Workspace crates are licensed under LGPL-3.0-or-later (with bundled upstream
+# KiCad `.proto` definitions in `kicad-ipc-proto` under GPL-3.0-or-later and
+# MIT); scope copyleft allowances strictly to workspace members rather than
+# third-party dependencies.
+[[licenses.exceptions]]
+crate = "kicad-ipc-proto"
+allow = ["LGPL-3.0-or-later", "GPL-3.0-or-later", "MIT"]
+
+[[licenses.exceptions]]
+crate = "kicad-ipc-client"
+allow = ["LGPL-3.0-or-later"]
+
+[[licenses.exceptions]]
+crate = "kicad-mcp"
+allow = ["LGPL-3.0-or-later"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Architectural layering:
+# L1 `kicad-ipc-proto`  -> pure protocol & reflection
+# L2 `kicad-ipc-client` -> `kicad-ipc-proto` + `nng`
+# L3 `kicad-mcp`        -> `kicad-ipc-proto` + `kicad-ipc-client` + MCP/CLI runtime
+deny = [
+    { crate = "anyhow", wrappers = [
+        "kicad-mcp",
+        "prost-derive",
+    ] },
+    { crate = "clap", wrappers = [
+        "kicad-mcp",
+    ] },
+    { crate = "kicad-ipc-client", wrappers = [
+        "kicad-mcp",
+    ] },
+    { crate = "nng", wrappers = [
+        "kicad-ipc-client",
+    ] },
+    { crate = "rmcp", wrappers = [
+        "kicad-mcp",
+    ] },
+    { crate = "schemars", wrappers = [
+        "kicad-mcp",
+        "rmcp",
+    ] },
+    { crate = "tokio", wrappers = [
+        "kicad-mcp",
+        "rmcp",
+        "tokio-util",
+    ] },
+    { crate = "tracing-subscriber", wrappers = [
+        "kicad-mcp",
+    ] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

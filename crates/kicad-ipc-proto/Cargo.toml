@@ -1,0 +1,30 @@
+[package]
+name = "kicad-ipc-proto"
+description = "Compiled KiCad IPC API protobuf wire types, reflection descriptors, and verified command catalog."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+# Original Rust source in this crate is LGPL-3.0-or-later; the bundled upstream
+# KiCad `.proto` files under `proto/` are GPL-3.0-or-later (with selected
+# MIT-licensed library and variant protos), and `data/command_mappings.json` is
+# derived from MIT-licensed `kicad-python`.
+license = "LGPL-3.0-or-later AND GPL-3.0-or-later AND MIT"
+repository.workspace = true
+keywords = ["kicad", "protobuf", "ipc", "eda", "pcb"]
+categories = ["development-tools", "encoding", "hardware-support"]
+readme = "README.md"
+
+[dependencies]
+prost = { workspace = true }
+prost-reflect = { workspace = true }
+prost-types = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
+[lints]
+workspace = true

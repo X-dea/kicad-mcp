@@ -1,0 +1,362 @@
+//! PCB MCP tool parameters and handlers.
+
+use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use super::{HandleParams, KicadMcpServer, ReferenceFilterParams};
+use crate::{
+    default_true,
+    pcb::{
+        BoardDesignRulesUpdateRequest, BoardOutlineRequest, BoardSyncRequest, BoardTextSpec,
+        DiffPairRequest, FlipDirection, FootprintMoveSpec, GeometryAuditRequest, PcbDrcRequest,
+        PcbExportRequest, PlaceFootprintSpec, TrackSpec, ViaSpec, ZoneRequest,
+    },
+};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetLayersParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Copper layer count (even integer `2..=32`).
+    copper_layers: u32,
+    /// Full replacement list of enabled non-copper layers (replaces entire set
+    /// and permanently deletes items on omitted layers; omit to preserve
+    /// existing layers).
+    non_copper_layers: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PlaceFootprintsParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Footprints to place atomically (rolled back on error).
+    footprints: Vec<PlaceFootprintSpec>,
+    /// Include transformed board pad coordinates (default `true`).
+    #[serde(default = "default_true")]
+    include_pads: bool,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveFootprintsParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Footprint move/rotation/silkscreen updates.
+    moves: Vec<FootprintMoveSpec>,
+    /// Include transformed board pad coordinates (default `true`).
+    #[serde(default = "default_true")]
+    include_pads: bool,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FlipItemsParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Board item UUIDs to flip.
+    ids: Vec<String>,
+    /// Mirror axis: `left_right` or `top_bottom` (default `left_right`).
+    #[serde(default)]
+    direction: FlipDirection,
+    /// Include transformed pad coordinates for footprints (default `true`).
+    #[serde(default = "default_true")]
+    include_pads: bool,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddTracksParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Track segments or polylines to create atomically.
+    tracks: Vec<TrackSpec>,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddViasParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Through-hole vias to create atomically.
+    vias: Vec<ViaSpec>,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddBoardTextsParams {
+    /// Active PCB handle.
+    handle: String,
+    /// Text items to place atomically.
+    texts: Vec<BoardTextSpec>,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[tool_router(router = pcb_tools, vis = "pub(super)")]
+impl KicadMcpServer {
+    #[tool(
+        description = "Read PCB summary: copper/enabled layers, `board_bounds_mm`, footprints, net names/count, and track/via/zone counts.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn pcb_summary(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_summary(&p.handle)).await
+    }
+
+    #[tool(
+        description = "Read PCB footprint pad numbers, net names, and board coordinates in mm (optional reference filter).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn pcb_pads(&self, Parameters(p): Parameters<ReferenceFilterParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_pads(&p.handle, p.reference.as_deref()))
+            .await
+    }
+
+    #[tool(
+        description = "Read PCB DRC constraints, enabled layers, stackup summary, and project netclasses in mm.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn pcb_design_rules(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_design_rules(&p.handle)).await
+    }
+
+    #[tool(
+        description = "Update PCB DRC minimum constraints and/or project netclasses via read-modify-write. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_set_design_rules(
+        &self,
+        Parameters(p): Parameters<BoardDesignRulesUpdateRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_set_design_rules(p)).await
+    }
+
+    #[tool(
+        description = "Configure PCB copper layer count (even `2..=32`) and optionally replace all enabled non-copper layers. Disabling any layer permanently deletes items on removed layers; omit `non_copper_layers` to preserve them. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_set_layers(&self, Parameters(p): Parameters<SetLayersParams>) -> CallToolResult {
+        self.run(move |s| {
+            s.pcb_set_layers(&p.handle, p.copper_layers, p.non_copper_layers.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Forward-annotate the PCB directly from an open schematic in the same project (no `.net` file required; deletes extra footprints by default). Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_update_from_sch(
+        &self,
+        Parameters(p): Parameters<BoardSyncRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_update_from_sch(p)).await
+    }
+
+    #[tool(
+        description = "Batch-place one or more library footprints onto BL_F_Cu or BL_B_Cu atomically (rolls back on error). Returns summaries with transformed pads. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_place_footprints(
+        &self,
+        Parameters(p): Parameters<PlaceFootprintsParams>,
+    ) -> CallToolResult {
+        self.run(move |s| {
+            s.pcb_place_footprints(&p.handle, &p.footprints, p.include_pads, p.verbose)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Batch move, rotate (transforming child pads/shapes/fields), or adjust Reference/Value silkscreen position and visibility. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_move_footprints(
+        &self,
+        Parameters(p): Parameters<MoveFootprintsParams>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_move_footprints(&p.handle, &p.moves, p.include_pads, p.verbose))
+            .await
+    }
+
+    #[tool(
+        description = "Flip board items (e.g. footprints) to the opposite side via KiCad FlipItems. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_flip_items(&self, Parameters(p): Parameters<FlipItemsParams>) -> CallToolResult {
+        self.run(move |s| {
+            s.pcb_flip_items(&p.handle, &p.ids, p.direction, p.include_pads, p.verbose)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Route copper track segments or polylines (`points_mm` with optional 45° `miter_mm`) atomically. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_tracks(&self, Parameters(p): Parameters<AddTracksParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_add_tracks(&p.handle, &p.tracks, p.verbose))
+            .await
+    }
+
+    #[tool(
+        description = "Route an edge-coupled differential pair along centerline waypoints (optional 45° `miter_mm`) with optional pad fan-in/fan-out, reporting lengths and skew. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_diff_pair(
+        &self,
+        Parameters(p): Parameters<DiffPairRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_add_diff_pair(p)).await
+    }
+
+    #[tool(
+        description = "Place through-hole copper vias atomically on the PCB. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_vias(&self, Parameters(p): Parameters<AddViasParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_add_vias(&p.handle, &p.vias, p.verbose))
+            .await
+    }
+
+    #[tool(
+        description = "Add a copper pour zone (rectangle, polygon, or omit geometry to pour over the full board bounding box; KiCad clips filled copper to Edge.Cuts) with thermal relief and optional refill. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_zone(&self, Parameters(p): Parameters<ZoneRequest>) -> CallToolResult {
+        self.run(move |s| s.pcb_add_zone(p)).await
+    }
+
+    #[tool(
+        description = "Refill all copper pour zones on the PCB and wait for completion. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_refill_zones(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
+        self.run(move |s| s.pcb_refill_zones(&p.handle)).await
+    }
+
+    #[tool(
+        description = "Add a rectangular (optional `corner_radius_mm`) or polygonal board outline on BL_Edge_Cuts. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_board_outline(
+        &self,
+        Parameters(p): Parameters<BoardOutlineRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_add_board_outline(p)).await
+    }
+
+    #[tool(
+        description = "Add one or more silkscreen, fab, or copper text labels atomically on the PCB. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_texts(
+        &self,
+        Parameters(p): Parameters<AddBoardTextsParams>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_add_texts(&p.handle, &p.texts, p.verbose))
+            .await
+    }
+
+    #[tool(
+        description = "Run live in-memory PCB DRC via KiCad IPC with resolved endpoints on unconnected items. Pass `unconnected_only: true` (and optional `net`) for focused ratsnest checks while routing.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn pcb_drc(&self, Parameters(p): Parameters<PcbDrcRequest>) -> CallToolResult {
+        self.run(move |s| s.pcb_drc(p)).await
+    }
+
+    #[tool(
+        description = "Run native DFM geometry audit: flags same-layer track/arc bends sharper than `min_angle_deg` (default 130°) and tracks/arcs/vias inside circular keepouts or mounting-hole courtyards.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn pcb_audit_geometry(
+        &self,
+        Parameters(p): Parameters<GeometryAuditRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_audit_geometry(p)).await
+    }
+
+    #[tool(
+        description = "Export PCB artifacts: svg, png (2D plot, optional `side`/`dpi`), render_top/render_bottom (3D PNG), gerbers, drill, position (CSV), or step. Save first in headless mode. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_export(&self, Parameters(p): Parameters<PcbExportRequest>) -> CallToolResult {
+        self.run(move |s| s.pcb_export(p)).await
+    }
+}
