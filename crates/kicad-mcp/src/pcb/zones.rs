@@ -1,4 +1,4 @@
-//! Copper pour zones and board outlines on `BL_Edge_Cuts`.
+//! Copper pour zones, keepout rule areas, and board outlines on `BL_Edge_Cuts`.
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use proto::kiapi::{
     board::{
         commands::BoardBoundingBoxMode,
         types::{
-            BoardGraphicShape, BoardLayer, CopperZoneSettings, IslandRemovalMode,
+            BoardGraphicShape, BoardLayer, CopperZoneSettings, IslandRemovalMode, RuleAreaSettings,
             ThermalSpokeSettings, Zone, ZoneBorderSettings, ZoneBorderStyle,
             ZoneConnectionSettings, ZoneConnectionStyle, ZoneFillMode, ZoneType, zone::Settings,
         },
@@ -92,6 +92,45 @@ pub(crate) struct ZoneRequest {
     /// Thermal spoke bridge width in mm (default `0.30`).
     thermal_bridge_width_mm: Option<f64>,
     /// Refill all zones immediately (default `true`).
+    refill: Option<bool>,
+    /// Return raw protobuf JSON (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+/// Native KiCad keepout / rule-area zone request (`ZT_RULE_AREA`).
+///
+/// Provide either `top_left_mm` + `bottom_right_mm` or `corners_mm` (`>= 3`
+/// vertices). Omit `layers` to apply across all enabled copper layers (useful
+/// for RF antenna keepouts).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeepoutZoneRequest {
+    /// Active PCB handle.
+    handle: String,
+    /// Optional rule-area label (e.g. `"RF_ANTENNA"`).
+    name: Option<String>,
+    /// Rectangle top-left in mm (paired with `bottom_right_mm`).
+    top_left_mm: Option<PointMm>,
+    /// Rectangle bottom-right in mm (paired with `top_left_mm`).
+    bottom_right_mm: Option<PointMm>,
+    /// Simple polygon with at least three distinct vertices.
+    corners_mm: Option<Vec<PointMm>>,
+    /// Enabled copper layers to protect. Defaults to every enabled copper
+    /// layer.
+    layers: Option<Vec<String>>,
+    /// Forbid copper zone fills inside the region (default `true`).
+    keepout_copper: Option<bool>,
+    /// Forbid vias inside the region (default `true`).
+    keepout_vias: Option<bool>,
+    /// Forbid tracks inside the region (default `true`).
+    keepout_tracks: Option<bool>,
+    /// Forbid pads inside the region (default `false`).
+    keepout_pads: Option<bool>,
+    /// Forbid footprints inside the region (default `false`).
+    keepout_footprints: Option<bool>,
+    /// Refill copper zones immediately so pours carve out around the keepout
+    /// (default `true`).
     refill: Option<bool>,
     /// Return raw protobuf JSON (default `false`).
     #[serde(default)]
@@ -232,27 +271,111 @@ impl Session {
             ..Default::default()
         };
 
+        self.create_zone(&board, zone, req.refill.unwrap_or(true), req.verbose)
+    }
+
+    /// Creates a native KiCad rule area / keepout zone (`ZT_RULE_AREA`) on the
+    /// specified copper layers (or all enabled copper layers when `layers` is
+    /// omitted) and optionally refills copper pours so they carve out around
+    /// the keepout.
+    pub(crate) fn pcb_add_keepout(&mut self, req: KeepoutZoneRequest) -> Result<Value> {
+        self.write_gate()?;
+        let keepout_copper = req.keepout_copper.unwrap_or(true);
+        let keepout_vias = req.keepout_vias.unwrap_or(true);
+        let keepout_tracks = req.keepout_tracks.unwrap_or(true);
+        let keepout_pads = req.keepout_pads.unwrap_or(false);
+        let keepout_footprints = req.keepout_footprints.unwrap_or(false);
+        ensure!(
+            keepout_copper || keepout_vias || keepout_tracks || keepout_pads || keepout_footprints,
+            "keepout must enable at least one restriction (keepout_copper, keepout_vias, keepout_tracks, keepout_pads, or keepout_footprints)"
+        );
+
+        let outline = keepout_outline(
+            req.top_left_mm,
+            req.bottom_right_mm,
+            req.corners_mm.as_deref(),
+        )?;
+
+        let board = self.require_document(&req.handle, DocumentType::DoctypePcb)?;
+        let enabled = self.enabled_copper_layers(&board)?;
+        let mut layers = if let Some(names) = req.layers {
+            ensure!(!names.is_empty(), "layers must be non-empty when provided");
+            names
+                .iter()
+                .map(|name| {
+                    let layer = parse_copper_layer(name)?;
+                    ensure!(
+                        enabled.contains(&layer),
+                        "keepout layer `{name}` is disabled on this board"
+                    );
+                    Ok(layer as i32)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            ensure!(
+                !enabled.is_empty(),
+                "board has no enabled copper layers for keepout zone"
+            );
+            enabled.into_iter().map(|layer| layer as i32).collect()
+        };
+        layers.sort_unstable();
+        layers.dedup();
+
+        let zone = Zone {
+            r#type: ZoneType::ZtRuleArea as i32,
+            layers,
+            name: req.name.unwrap_or_default().trim().to_owned(),
+            outline: Some(PolySet {
+                polygons: vec![PolygonWithHoles {
+                    outline: Some(outline),
+                    holes: Vec::new(),
+                }],
+            }),
+            border: Some(ZoneBorderSettings {
+                style: ZoneBorderStyle::ZbsDiagonalEdge as i32,
+                pitch: Some(geometry::distance_mm(0.5)?),
+            }),
+            settings: Some(Settings::RuleAreaSettings(RuleAreaSettings {
+                keepout_copper,
+                keepout_vias,
+                keepout_tracks,
+                keepout_pads,
+                keepout_footprints,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        self.create_zone(&board, zone, req.refill.unwrap_or(true), req.verbose)
+    }
+
+    fn create_zone(
+        &mut self,
+        board: &DocumentSpecifier,
+        zone: Zone,
+        refill: bool,
+        verbose: bool,
+    ) -> Result<Value> {
+        let keepout = zone.r#type() == ZoneType::ZtRuleArea;
         let created = self
             .client()?
-            .create_items(&board, vec![Any::from_msg(&zone)?], None)?;
-        let refill = req.refill.unwrap_or(true);
-        if refill && let Err(err) = self.refill_board_zones(&board) {
+            .create_items(board, vec![Any::from_msg(&zone)?], None)?;
+        if refill && let Err(err) = self.refill_board_zones(board) {
             let ids: Vec<String> = created
                 .iter()
                 .filter_map(|item| proto::decode_any_uuid(item).ok().flatten())
                 .collect();
-            let created_desc = if ids.is_empty() {
-                "zone was created".to_owned()
+            let tool = if keepout {
+                "pcb_add_keepout"
             } else {
-                format!("zone(s) [{}] created", ids.join(", "))
+                "pcb_add_zone"
             };
-            return Err(err).with_context(|| {
-                format!(
-                    "{created_desc}, but refilling zones failed; call pcb_refill_zones instead of pcb_add_zone to avoid duplicate zones"
-                )
-            });
+            return Err(err).with_context(|| format!(
+                "zone created (IDs: {}), but refilling failed. Call pcb_refill_zones instead of {tool} to avoid duplicates",
+                ids.join(", ")
+            ));
         }
-        let zones_json = if req.verbose {
+        let zones_json = if verbose {
             items_json(&created)?
         } else {
             let mut rows = Vec::with_capacity(created.len());
@@ -262,7 +385,8 @@ impl Session {
             }
             Value::Array(rows)
         };
-        Ok(json!({ "zones": zones_json, "refilled": refill }))
+        let key = if keepout { "keepouts" } else { "zones" };
+        Ok(json!({ (key): zones_json, "refilled": refill }))
     }
 
     /// Refills all copper pour zones on the PCB and waits for completion.
@@ -352,6 +476,62 @@ impl Session {
     }
 }
 
+/// Validate the rule area after rounding coordinates to nanometres.
+fn keepout_outline(
+    top_left: Option<PointMm>,
+    bottom_right: Option<PointMm>,
+    corners: Option<&[PointMm]>,
+) -> Result<PolyLine> {
+    use super::segment::{intersects, on_segment};
+
+    let points = match (top_left, bottom_right, corners) {
+        (Some(a), Some(b), None) => {
+            return rect_polyline(
+                geometry::vector2_mm(a.x_mm, a.y_mm)?,
+                geometry::vector2_mm(b.x_mm, b.y_mm)?,
+            );
+        }
+        (None, None, Some(points)) => points,
+        _ => bail!("provide either (top_left_mm + bottom_right_mm) or corners_mm (>= 3 vertices)"),
+    };
+    let mut vertices = points
+        .iter()
+        .map(|p| geometry::vector2_mm(p.x_mm, p.y_mm))
+        .collect::<kicad_ipc_client::Result<Vec<_>>>()?;
+    if !vertices.is_empty() && vertices.first() == vertices.last() {
+        vertices.pop();
+    }
+    let n = vertices.len();
+    ensure!(
+        n >= 3,
+        "polygonal keepout requires at least 3 distinct vertices in corners_mm"
+    );
+
+    let edges = vertices
+        .iter()
+        .copied()
+        .zip(vertices.iter().copied().cycle().skip(1));
+    for (i, (a, b)) in edges.clone().enumerate() {
+        ensure!(
+            a != b,
+            "keepout edge {i} has zero length after rounding to nanometres"
+        );
+        for (j, (c, d)) in edges.clone().enumerate().skip(i + 1) {
+            // Adjacent edges may share their common endpoint only. This also
+            // rejects a closed, entirely collinear polygon.
+            let invalid = if j == i + 1 {
+                on_segment(a, b, d) || on_segment(c, d, a)
+            } else if i == 0 && j == n - 1 {
+                on_segment(a, b, c) || on_segment(c, d, b)
+            } else {
+                intersects(a, b, c, d)
+            };
+            ensure!(!invalid, "keepout edges {i} and {j} intersect or overlap");
+        }
+    }
+    Ok(closed_polyline(vertices))
+}
+
 fn rect_polyline(a: Vector2, b: Vector2) -> Result<PolyLine> {
     let min_x = a.x_nm.min(b.x_nm);
     let max_x = a.x_nm.max(b.x_nm);
@@ -379,7 +559,11 @@ fn rect_polyline(a: Vector2, b: Vector2) -> Result<PolyLine> {
             y_nm: max_y,
         },
     ];
-    Ok(PolyLine {
+    Ok(closed_polyline(corners))
+}
+
+fn closed_polyline(corners: impl IntoIterator<Item = Vector2>) -> PolyLine {
+    PolyLine {
         nodes: corners
             .into_iter()
             .map(|pt| PolyLineNode {
@@ -387,7 +571,7 @@ fn rect_polyline(a: Vector2, b: Vector2) -> Result<PolyLine> {
             })
             .collect(),
         closed: true,
-    })
+    }
 }
 
 fn build_board_outline_geometry(
@@ -532,5 +716,82 @@ mod tests {
             })
             .expect_err("negative clearance must fail before document lookup or IPC");
         assert!(err.to_string().contains("must be positive"));
+    }
+
+    #[test]
+    fn keepouts_require_a_simple_nonzero_polygon_after_rounding() {
+        let pt = |x_mm, y_mm| PointMm { x_mm, y_mm };
+        let a = pt(0.0, 0.0);
+        let b = pt(2.0, 0.0);
+        let c = pt(2.0, 2.0);
+        let d = pt(0.0, 2.0);
+        for points in [
+            vec![a, b, pt(3.0, 0.0)],
+            vec![a, b, pt(2.0, 0.0000004), c],
+            vec![a, c, b, d],
+            vec![a, b, pt(1.0, 0.0), c],
+            vec![a, b, c, a, d],
+        ] {
+            assert!(
+                keepout_outline(None, None, Some(&points)).is_err(),
+                "{points:?}"
+            );
+        }
+        let line = keepout_outline(None, None, Some(&[a, b, c, pt(1.0, 1.0), d, a]))
+            .expect("concave polygon with a repeated closing vertex");
+        assert_eq!(line.nodes.len(), 5);
+    }
+
+    #[test]
+    fn pcb_add_keepout_rejects_empty_restrictions_and_missing_geometry_before_ipc() {
+        let mut session = Session::new(crate::Config {
+            allow_writes: true,
+            ..Default::default()
+        })
+        .expect("create writable session");
+
+        let no_rules = session
+            .pcb_add_keepout(KeepoutZoneRequest {
+                handle: "1".into(),
+                name: Some("RF".into()),
+                top_left_mm: Some(PointMm {
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                }),
+                bottom_right_mm: Some(PointMm {
+                    x_mm: 10.0,
+                    y_mm: 10.0,
+                }),
+                corners_mm: None,
+                layers: None,
+                keepout_copper: Some(false),
+                keepout_vias: Some(false),
+                keepout_tracks: Some(false),
+                keepout_pads: Some(false),
+                keepout_footprints: Some(false),
+                refill: None,
+                verbose: false,
+            })
+            .expect_err("all-false keepout must fail closed");
+        assert!(no_rules.to_string().contains("at least one restriction"));
+
+        let no_geom = session
+            .pcb_add_keepout(KeepoutZoneRequest {
+                handle: "1".into(),
+                name: None,
+                top_left_mm: None,
+                bottom_right_mm: None,
+                corners_mm: None,
+                layers: None,
+                keepout_copper: None,
+                keepout_vias: None,
+                keepout_tracks: None,
+                keepout_pads: None,
+                keepout_footprints: None,
+                refill: None,
+                verbose: false,
+            })
+            .expect_err("keepout without geometry must fail closed");
+        assert!(no_geom.to_string().contains("top_left_mm"));
     }
 }

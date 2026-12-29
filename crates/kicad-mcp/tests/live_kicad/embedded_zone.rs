@@ -77,6 +77,43 @@ async fn verify_embedded_zone(mut client: LiveMcpClient) {
     let _nodes_a_before = extract_zone_nodes(fp_a);
     let nodes_b_native = extract_zone_nodes(fp_b);
 
+    // At +90 degrees the positive local X edge extends 1.1 mm upwards.
+    let tracks = client.call_ok("pcb_add_tracks", json!({
+        "handle": pcb_handle,
+        "tracks": [
+            { "start_mm": {"x_mm": 9, "y_mm": 20}, "end_mm": {"x_mm": 11, "y_mm": 20} },
+            { "start_mm": {"x_mm": 49, "y_mm": 58.94}, "end_mm": {"x_mm": 51, "y_mm": 58.94}, "width_mm": 0.1 },
+            { "start_mm": {"x_mm": 49, "y_mm": 60}, "end_mm": {"x_mm": 51, "y_mm": 60}, "layer": "BL_B_Cu" }
+        ]
+    })).await;
+    let audit = client
+        .call_ok("pcb_audit_geometry", json!({"handle": pcb_handle}))
+        .await;
+    assert_eq!(audit["checked_keepouts"], 0, "{audit}");
+    let drc = client
+        .call_ok(
+            "pcb_drc",
+            json!({
+                "handle": pcb_handle, "schematic_parity": false, "report_all_track_errors": true
+            }),
+        )
+        .await;
+    let markers = drc["violations"].as_array().expect("DRC markers");
+    for (i, track) in tracks
+        .as_array()
+        .expect("created tracks")
+        .iter()
+        .enumerate()
+    {
+        let blocked = markers.iter().any(|m| {
+            m["type"] == "DRCET_ALLOWED_ITEMS"
+                && m["items"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&track["id"]))
+        });
+        assert_eq!(blocked, i < 2, "track {i}: {drc}");
+    }
+
     // Move + rotate J1 to match J2's exact position and angle, then re-read.
     let moved = client
         .call_ok(

@@ -9,8 +9,9 @@ use crate::{
     default_true,
     pcb::{
         BoardDesignRulesUpdateRequest, BoardOutlineRequest, BoardSyncRequest, BoardTextSpec,
-        DiffPairRequest, FlipDirection, FootprintMoveSpec, GeometryAuditRequest, PcbDrcRequest,
-        PcbExportRequest, PlaceFootprintSpec, TrackSpec, ViaSpec, ZoneRequest,
+        DiffPairRequest, FlipDirection, FootprintMoveSpec, GeometryAuditRequest,
+        KeepoutZoneRequest, PcbDrcRequest, PcbExportRequest, PlaceFootprintSpec, TrackSpec,
+        ViaSpec, ZoneRequest,
     },
 };
 
@@ -286,6 +287,21 @@ impl KicadMcpServer {
     }
 
     #[tool(
+        description = "Add a native KiCad rule-area / keepout zone (`ZT_RULE_AREA`, rectangle or polygon) on specified copper layers (or all enabled copper layers when `layers` is omitted) to block copper pours, vias, tracks, pads, or footprints (e.g. RF antenna keepouts). Refills copper zones by default. Requires --allow-writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pcb_add_keepout(
+        &self,
+        Parameters(p): Parameters<KeepoutZoneRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.pcb_add_keepout(p)).await
+    }
+
+    #[tool(
         description = "Refill all copper pour zones on the PCB and wait for completion. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
@@ -330,7 +346,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Run live in-memory PCB DRC via KiCad IPC with resolved endpoints on unconnected items. Pass `unconnected_only: true` (and optional `net`) for focused ratsnest checks while routing.",
+        description = "Run KiCad DRC on the live PCB, including board and footprint rule areas. Resolves endpoints on unconnected items. Pass `unconnected_only: true` (and optional `net`) for focused ratsnest checks while routing.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_drc(&self, Parameters(p): Parameters<PcbDrcRequest>) -> CallToolResult {
@@ -338,7 +354,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Run native DFM geometry audit: flags same-layer track/arc bends sharper than `min_angle_deg` (default 130°) and tracks/arcs/vias inside circular keepouts or mounting-hole courtyards.",
+        description = "Check routing geometry, circular keepouts, mounting hole clearances, forbidden trace layers, reference-plane continuity and optional silkscreen coverage, orientation and overlaps. Use pcb_drc for board and footprint rule areas.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_audit_geometry(

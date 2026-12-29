@@ -31,7 +31,7 @@ mod export;
 mod symbols;
 
 pub(crate) use annotations::{LabelSpec, SchematicTextSpec, WireSegmentSpec};
-pub(crate) use export::SchematicExportFormat;
+pub(crate) use export::SchematicExportRequest;
 pub(crate) use symbols::{PinRemapRequest, PlaceSymbolSpec, SymbolMoveSpec};
 
 /// Back-annotation reference reconciliation mode.

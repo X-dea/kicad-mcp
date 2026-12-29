@@ -38,4 +38,4 @@ pub use client::Client;
 pub use error::{Error, Result};
 pub use headless::default_cli_path;
 pub use kicad_ipc_proto as proto;
-pub use schematic::PlaceSymbolOptions;
+pub use schematic::{PlaceSymbolOptions, SchematicBomConfig};

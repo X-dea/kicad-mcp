@@ -1,7 +1,7 @@
 //! PCB net queries, layer/stackup queries, footprint placement, flipping,
 //! zone refilling, and manufacturing export jobs on [`crate::Client`].
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use kicad_ipc_proto as proto;
 use prost_types::Any;
@@ -12,7 +12,8 @@ use proto::kiapi::{
             BoardBoundingBoxMode, BoardBoundingBoxResponse, BoardDesignRulesResponse,
             BoardEnabledLayersResponse, BoardFlipDirection, BoardStackupResponse, FlipItems,
             FlipItemsResponse, GetBoardBoundingBox, GetBoardDesignRules, GetBoardEnabledLayers,
-            GetBoardStackup, GetNets, NetsResponse, PlaceFootprintFromLibrary, SetBoardDesignRules,
+            GetBoardStackup, GetNets, GetPadShapeAsPolygon, NetsResponse,
+            PadShapeAsPolygonResponse, PlaceFootprintFromLibrary, SetBoardDesignRules,
             SetBoardEnabledLayers,
         },
         jobs::{
@@ -37,15 +38,15 @@ use proto::kiapi::{
         tasks::StartTaskResponse,
         types::{
             Angle, AntialiasingMode, Box2, DocumentSpecifier, Kiid, LibraryIdentifier,
-            MapMergeMode, ProjectSpecifier, RunJobResponse, RunJobSettings, Units, Vector2,
-            Vector3D,
+            MapMergeMode, PolygonWithHoles, ProjectSpecifier, RunJobResponse, RunJobSettings,
+            Units, Vector2, Vector3D,
         },
     },
 };
 
 use crate::{
     Client, Error, Result,
-    editor::{ensure_item_status, extract_item_result, item_header},
+    editor::{ensure_item_status, extract_item_result, indexed_geometry, item_header},
     tasks::{extract_task_token, validate_task_timeout},
 };
 
@@ -149,6 +150,27 @@ impl Client {
             netclass_filter: netclass_filter.to_vec(),
         })?;
         Ok(reply.nets)
+    }
+
+    /// Returns KiCad's copper polygon for each distinct pad UUID on one
+    /// layer in board coordinates. KiCad merges custom primitives and
+    /// approximates curves with segments. Missing or mismatched entries
+    /// return [`Error::Response`] without partial data.
+    pub fn pad_shapes(
+        &mut self,
+        board: &DocumentSpecifier,
+        pads: &[Kiid],
+        layer: BoardLayer,
+    ) -> Result<HashMap<String, PolygonWithHoles>> {
+        if pads.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let reply: PadShapeAsPolygonResponse = self.request(&GetPadShapeAsPolygon {
+            board: Some(board.clone()),
+            pads: pads.to_vec(),
+            layer: layer as i32,
+        })?;
+        indexed_geometry("GetPadShapeAsPolygon", pads, reply.pads, reply.polygons)
     }
 
     /// Queries enabled layers and copper layer count for `board`.

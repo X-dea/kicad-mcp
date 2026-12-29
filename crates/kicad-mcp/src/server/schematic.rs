@@ -8,7 +8,7 @@ use super::{HandleParams, KicadMcpServer, ReferenceFilterParams};
 use crate::{
     PointMm, default_true,
     schematic::{
-        LabelSpec, PinRemapRequest, PlaceSymbolSpec, SchematicExportFormat, SchematicSyncRequest,
+        LabelSpec, PinRemapRequest, PlaceSymbolSpec, SchematicExportRequest, SchematicSyncRequest,
         SchematicTextSpec, SymbolMoveSpec, WireSegmentSpec,
     },
 };
@@ -103,20 +103,6 @@ struct AddSchematicTextsParams {
     /// Return raw protobuf JSON (default `false`).
     #[serde(default)]
     verbose: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SchematicExportParams {
-    /// Active schematic handle.
-    handle: String,
-    /// Output directory (`svg`/multi-sheet `png`) or file path (relative to
-    /// project).
-    output_path: String,
-    /// Export format.
-    format: SchematicExportFormat,
-    /// Raster DPI for `png` (`72..=2400`, default `200`).
-    dpi: Option<i32>,
 }
 
 #[tool_router(router = schematic_tools, vis = "pub(super)")]
@@ -284,16 +270,18 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Export schematic as svg, png (optional `dpi`), pdf, netlist_xml, or netlist_sexpr. Save first with `save_document` for headless svg/png/pdf. Requires --allow-writes.",
+        description = "Export schematic as svg, png (optional `dpi`), pdf, bom (CSV; optional `exclude_dnp`/`group_symbols`/`bom_preset`), netlist_xml, or netlist_sexpr. Save first with `save_document` for headless svg/png/pdf/bom. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
             open_world_hint = false
         )
     )]
-    async fn sch_export(&self, Parameters(p): Parameters<SchematicExportParams>) -> CallToolResult {
-        self.run(move |s| s.sch_export(&p.handle, &p.output_path, p.format, p.dpi))
-            .await
+    async fn sch_export(
+        &self,
+        Parameters(p): Parameters<SchematicExportRequest>,
+    ) -> CallToolResult {
+        self.run(move |s| s.sch_export(p)).await
     }
 }
 

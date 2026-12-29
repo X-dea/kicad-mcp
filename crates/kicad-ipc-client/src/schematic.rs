@@ -22,9 +22,10 @@ use proto::kiapi::{
             SchematicHierarchyResponse, SchematicNetlistResponse,
         },
         jobs::{
+            BomField, BomFieldSettings, BomFormatSettings, RunSchematicJobExportBom,
             RunSchematicJobExportNetlist, RunSchematicJobExportPdf, RunSchematicJobExportPng,
-            RunSchematicJobExportSvg, SchematicJobSheetMode, SchematicNetlistFormat,
-            SchematicPlotSettings,
+            RunSchematicJobExportSvg, SchematicJobPageSize, SchematicJobSheetMode,
+            SchematicNetlistFormat, SchematicPlotSettings,
         },
         tasks::{ErcTaskResult, GetErcTaskResult, StartErcTask},
         types::{
@@ -39,6 +40,34 @@ use crate::{
     editor::item_header,
     tasks::{extract_task_token, validate_task_timeout},
 };
+
+/// Configuration for [`Client::export_schematic_bom`].
+#[derive(Debug, Clone)]
+pub struct SchematicBomConfig {
+    /// KiCad BOM format preset (built-ins: `"CSV"`, `"TSV"`, `"Semicolons"`;
+    /// defaults to `"CSV"`).
+    pub format_preset: String,
+    /// Built-in column layout. Supported names are `"Grouped By Value and
+    /// Footprint"`, `"Grouped By Value"`, `"Default Editing"` and
+    /// `"Attributes"`.
+    pub field_preset: String,
+    /// Omit components marked do-not-populate (defaults to `true`).
+    pub exclude_dnp: bool,
+    /// Group symbols with matching `group_by` fields into a single row
+    /// (defaults to `true`).
+    pub group_symbols: bool,
+}
+
+impl Default for SchematicBomConfig {
+    fn default() -> Self {
+        Self {
+            format_preset: "CSV".to_owned(),
+            field_preset: "Grouped By Value and Footprint".to_owned(),
+            exclude_dnp: true,
+            group_symbols: true,
+        }
+    }
+}
 
 /// Parameters for [`Client::place_symbol_from_library`].
 #[derive(Debug, Clone)]
@@ -171,6 +200,9 @@ impl Client {
                 output_path: output_path.to_owned(),
             }),
             plot_settings: Some(SchematicPlotSettings {
+                plot_all: sheet_mode == SchematicJobSheetMode::SjsmAllSheets,
+                plot_drawing_sheet: true,
+                page_size: SchematicJobPageSize::SjpsAuto as i32,
                 sheet_mode: sheet_mode as i32,
                 ..Default::default()
             }),
@@ -191,6 +223,8 @@ impl Client {
             plot_settings: Some(SchematicPlotSettings {
                 plot_all: true,
                 plot_drawing_sheet: true,
+                page_size: SchematicJobPageSize::SjpsAuto as i32,
+                sheet_mode: SchematicJobSheetMode::SjsmAllSheets as i32,
                 ..Default::default()
             }),
             property_popups: false,
@@ -220,13 +254,47 @@ impl Client {
                 output_path: output_path.to_owned(),
             }),
             plot_settings: Some(SchematicPlotSettings {
+                plot_all: sheet_mode == SchematicJobSheetMode::SjsmAllSheets,
                 plot_drawing_sheet: true,
+                page_size: SchematicJobPageSize::SjpsAuto as i32,
                 sheet_mode: sheet_mode as i32,
                 ..Default::default()
             }),
             dpi,
             antialiasing: AntialiasingMode::AamStandard as i32,
             plot_background_color: Some(true),
+        })
+    }
+
+    /// Exports a schematic bill of materials (BOM) using KiCad's IPC job
+    /// runner. Rejects unknown field layouts before submitting the job because
+    /// a named KiCad preset can override the DNP and grouping options.
+    pub fn export_schematic_bom(
+        &mut self,
+        document: &DocumentSpecifier,
+        output_file: &str,
+        config: &SchematicBomConfig,
+    ) -> Result<RunJobResponse> {
+        let format_preset = config.format_preset.trim();
+        if format_preset.is_empty() {
+            return Err(Error::InvalidArgument(
+                "BOM format_preset must be non-empty".into(),
+            ));
+        }
+        let fields = bom_fields(config.field_preset.trim())?;
+        self.request(&RunSchematicJobExportBom {
+            job_settings: Some(RunJobSettings {
+                document: Some(document.clone()),
+                output_path: output_file.to_owned(),
+            }),
+            format: Some(BomFormatSettings {
+                preset_name: format_preset.to_owned(),
+                ..Default::default()
+            }),
+            fields: Some(fields),
+            exclude_dnp: config.exclude_dnp,
+            group_symbols: config.group_symbols,
+            variant_name: String::new(),
         })
     }
 
@@ -246,5 +314,98 @@ impl Client {
             format: format as i32,
             variant_name: String::new(),
         })
+    }
+}
+
+// A field preset makes KiCad use its saved grouping and DNP settings. Supply
+// the columns explicitly and keep fitted and unpopulated parts in separate
+// rows.
+fn bom_fields(layout: &str) -> Result<BomFieldSettings> {
+    let mut columns = vec![("Reference", "Reference", false)];
+    match layout {
+        "Grouped By Value and Footprint" | "Grouped By Value" => columns.extend([
+            ("Value", "Value", true),
+            ("Datasheet", "Datasheet", false),
+            (
+                "Footprint",
+                "Footprint",
+                layout == "Grouped By Value and Footprint",
+            ),
+            ("${QUANTITY}", "Qty", false),
+            ("${DNP}", "DNP", true),
+        ]),
+        "Default Editing" | "Attributes" => {
+            let editing = layout == "Default Editing";
+            if editing {
+                columns.push(("${QUANTITY}", "Qty", false));
+            }
+            columns.extend([
+                ("Value", "Value", true),
+                ("${DNP}", if editing { "DNP" } else { "Do Not Place" }, true),
+                ("${EXCLUDE_FROM_BOM}", "Exclude from BOM", true),
+                ("${EXCLUDE_FROM_BOARD}", "Exclude from Board", true),
+                ("${EXCLUDE_FROM_SIM}", "Exclude from Simulation", true),
+                (
+                    "${EXCLUDE_FROM_POS_FILES}",
+                    "Exclude from Position Files",
+                    true,
+                ),
+            ]);
+            if editing {
+                columns.extend([
+                    ("Footprint", "Footprint", true),
+                    ("Datasheet", "Datasheet", true),
+                ]);
+            }
+        }
+        _ => {
+            return Err(Error::InvalidArgument(format!(
+                "unsupported BOM field preset `{layout}`. Use Grouped By Value and Footprint, Grouped By Value, Default Editing or Attributes"
+            )));
+        }
+    }
+    Ok(BomFieldSettings {
+        fields: columns
+            .into_iter()
+            .map(|(name, label, group_by)| BomField {
+                name: name.into(),
+                label: label.into(),
+                group_by,
+            })
+            .collect(),
+        sort_field: "Reference".into(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_bom_layouts_preserve_population_groups_without_applying_a_saved_preset() {
+        for name in [
+            "Grouped By Value and Footprint",
+            "Grouped By Value",
+            "Default Editing",
+            "Attributes",
+        ] {
+            let settings = bom_fields(name).expect("built-in layout");
+            assert!(settings.preset_name.is_empty());
+            assert!(
+                settings
+                    .fields
+                    .iter()
+                    .any(|f| f.name == "${DNP}" && f.group_by)
+            );
+            assert_eq!(
+                settings
+                    .fields
+                    .iter()
+                    .any(|f| f.name == "Footprint" && f.group_by),
+                matches!(name, "Grouped By Value and Footprint" | "Default Editing")
+            );
+        }
+        assert!(bom_fields("unknown").is_err());
     }
 }

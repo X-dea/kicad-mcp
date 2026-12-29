@@ -164,7 +164,7 @@ impl Session {
             .map(|name| parse_board_layer(name))
             .collect::<Result<Vec<_>>>()?;
 
-        let mut response = self.run_export_job(
+        let (mut response, ()) = self.run_export_job(
             &board,
             || {
                 if matches!(format, PcbExportFormat::Gerbers | PcbExportFormat::Drill) {
@@ -174,7 +174,7 @@ impl Session {
                 }
                 Ok(())
             },
-            |client, board| {
+            |client, board, ()| {
                 let mut plot = BoardPlotConfig::default();
                 if matches!(format, PcbExportFormat::Svg | PcbExportFormat::Png) {
                     plot.drill_marks = PlotDrillMarks::PdmFull;

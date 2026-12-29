@@ -5,8 +5,8 @@
 //! - The official KiCad IPC API (`kicad-ipc-client` + `kicad-ipc-proto`) for
 //!   live schematic and PCB authoring, inspection, library search, in-memory
 //!   ERC/DRC, and export jobs.
-//! - Native Rust PCB geometry auditing for checks KiCad DRC does not perform
-//!   (acute/right-angle trace bends and circular mounting-hole keepouts).
+//! - Native PCB audits of routing, circular clearances, reference planes and
+//!   silkscreen.
 //!
 //! This server operates strictly over local stdio: it does not listen on HTTP
 //! or TCP sockets, defaults to read-only mode unless `--allow-writes` is

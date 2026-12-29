@@ -155,7 +155,7 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
 
     let list = client.send_request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 44, "expected 44 standard MCP tools");
+    assert_eq!(tools.len(), 45, "expected 45 standard MCP tools");
 
     let by_name: std::collections::HashMap<&str, &Value> = tools
         .iter()
@@ -167,6 +167,7 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
     assert!(!by_name.contains_key("api_schema"));
     assert!(!by_name.contains_key("pcb_unconnected"));
     assert!(by_name.contains_key("pcb_place_footprints"));
+    assert!(by_name.contains_key("pcb_add_keepout"));
     assert!(by_name.contains_key("pcb_add_texts"));
 
     // Verify compact schema post-processing removed `$schema`,
@@ -271,6 +272,14 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
         json!(false)
     );
     assert_eq!(
+        by_name["pcb_add_keepout"]["annotations"]["readOnlyHint"],
+        json!(false)
+    );
+    assert_eq!(
+        by_name["pcb_add_keepout"]["annotations"]["destructiveHint"],
+        json!(false)
+    );
+    assert_eq!(
         by_name["pcb_set_design_rules"]["annotations"]["readOnlyHint"],
         json!(false)
     );
@@ -358,6 +367,11 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
                 "net": "GND",
                 "inset_from_board_outline_mm": 0.5,
             }),
+        ),
+        (
+            "pcb_audit_geometry",
+            "keepout_areas",
+            json!({ "handle": "pcb1", "keepout_areas": [] }),
         ),
         (
             "pcb_set_design_rules",
@@ -454,6 +468,38 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
         "pcb_move_footprints should expose footprint attributes"
     );
     assert!(
+        by_name["sch_export"]["inputSchema"]
+            .to_string()
+            .contains("\"bom\"")
+            && by_name["sch_export"]["inputSchema"]["properties"]
+                .get("exclude_dnp")
+                .is_some()
+            && by_name["sch_export"]["inputSchema"]["properties"]
+                .get("group_symbols")
+                .is_some(),
+        "sch_export should expose bom format and BOM options"
+    );
+    let audit = &by_name["pcb_audit_geometry"]["inputSchema"]["properties"];
+    assert!(audit.get("check_rule_areas").is_none());
+    assert!(audit.get("keepout_areas").is_none());
+    for audit_prop in [
+        "min_miter_length_mm",
+        "check_octilinear",
+        "forbid_t_junctions",
+        "check_center_alignment",
+        "check_redundant_tracks",
+        "keepouts",
+        "auto_mounting_hole_radius_mm",
+        "forbid_trace_layers",
+        "reference_plane_checks",
+        "silkscreen",
+    ] {
+        assert!(
+            audit.get(audit_prop).is_some(),
+            "pcb_audit_geometry should expose `{audit_prop}`"
+        );
+    }
+    assert!(
         by_name["pcb_set_design_rules"]["inputSchema"]["properties"]
             .get("net_class_assignments")
             .is_some()
@@ -487,8 +533,8 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
     let raw_tools = raw_list["result"]["tools"].as_array().expect("tools array");
     assert_eq!(
         raw_tools.len(),
-        47,
-        "expected 47 MCP tools with --allow-writes --allow-raw"
+        48,
+        "expected 48 MCP tools with --allow-writes --allow-raw"
     );
 
     let raw_by_name: std::collections::HashMap<&str, &Value> = raw_tools

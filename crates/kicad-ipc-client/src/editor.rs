@@ -1,18 +1,20 @@
 //! Document lifecycle and generic item CRUD commands on [`crate::Client`].
 
+use std::collections::{HashMap, HashSet};
+
 use kicad_ipc_proto as proto;
 use prost_types::Any;
 use proto::kiapi::common::{
     commands::{
-        CloseDocument, CreateDocument, CreateItems, CreateItemsResponse, DeleteItems,
-        DeleteItemsResponse, DocumentModifiedState, GetDocumentModifiedState,
-        GetDocumentModifiedStateResponse, GetItems, GetItemsById, GetItemsResponse,
-        GetOpenDocuments, GetOpenDocumentsResponse, ItemDeletionStatus, ItemStatus, ItemStatusCode,
-        OpenDocument, OpenDocumentResponse, RevertDocument, SaveDocument, UpdateItems,
-        UpdateItemsResponse,
+        BoundingBoxMode, CloseDocument, CreateDocument, CreateItems, CreateItemsResponse,
+        DeleteItems, DeleteItemsResponse, DocumentModifiedState, GetBoundingBox,
+        GetBoundingBoxResponse, GetDocumentModifiedState, GetDocumentModifiedStateResponse,
+        GetItems, GetItemsById, GetItemsResponse, GetOpenDocuments, GetOpenDocumentsResponse,
+        ItemDeletionStatus, ItemStatus, ItemStatusCode, OpenDocument, OpenDocumentResponse,
+        RevertDocument, SaveDocument, UpdateItems, UpdateItemsResponse,
     },
     types::{
-        DocumentSpecifier, DocumentType, ItemHeader, ItemRequestStatus, KiCadObjectType, Kiid,
+        Box2, DocumentSpecifier, DocumentType, ItemHeader, ItemRequestStatus, KiCadObjectType, Kiid,
     },
 };
 
@@ -116,6 +118,25 @@ impl Client {
         })?;
         ensure_item_status("GetItemsById", reply.status())?;
         Ok(reply.items)
+    }
+
+    /// Queries KiCad's item-only bounding boxes in document coordinates.
+    /// Each distinct requested UUID must have exactly one box. Missing or
+    /// inconsistent results return [`Error::Response`] without partial data.
+    pub fn item_bounding_boxes(
+        &mut self,
+        document: &DocumentSpecifier,
+        items: &[Kiid],
+    ) -> Result<HashMap<String, Box2>> {
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let reply: GetBoundingBoxResponse = self.request(&GetBoundingBox {
+            header: Some(item_header(document)),
+            items: items.to_vec(),
+            mode: BoundingBoxMode::BbmItemOnly as i32,
+        })?;
+        indexed_geometry("GetBoundingBox", items, reply.items, reply.boxes)
     }
 
     /// Creates one or more items on `document` in a single batch IPC request.
@@ -224,6 +245,27 @@ impl Client {
     }
 }
 
+/// IPC replies associate geometry with the returned IDs, not request order.
+pub(crate) fn indexed_geometry<T>(
+    operation: &str,
+    requested: &[Kiid],
+    ids: Vec<Kiid>,
+    shapes: Vec<T>,
+) -> Result<HashMap<String, T>> {
+    if ids.len() != shapes.len() || ids.len() != requested.len() {
+        return Err(Error::Response(format!(
+            "{operation} returned inconsistent item and geometry counts"
+        )));
+    }
+    let mut expected: HashSet<_> = requested.iter().map(|id| id.value.as_str()).collect();
+    if ids.iter().any(|id| !expected.remove(id.value.as_str())) {
+        return Err(Error::Response(format!(
+            "{operation} returned mismatched item IDs"
+        )));
+    }
+    Ok(ids.into_iter().map(|id| id.value).zip(shapes).collect())
+}
+
 pub(crate) fn item_header(document: &DocumentSpecifier) -> ItemHeader {
     ItemHeader {
         document: Some(document.clone()),
@@ -259,5 +301,26 @@ pub(crate) fn extract_item_result(
         None => Err(Error::Response(format!(
             "{operation} item #{index} missing status"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_follows_returned_ids_and_rejects_partial_or_mismatched_replies() {
+        let ids = ["a", "b"].map(|value| Kiid {
+            value: value.into(),
+        });
+        let result = |reply, shapes| indexed_geometry("GetBoundingBox", &ids, reply, shapes);
+        let reversed = ids.iter().rev().cloned().collect();
+        let map = result(reversed, vec![2, 1]).expect("complete reordered response");
+        assert_eq!(map["a"], 1);
+        assert!(result(ids.to_vec(), vec![1]).is_err());
+        assert!(result(vec![ids[0].clone(); 2], vec![1, 2]).is_err());
+        assert!(result(vec![ids[0].clone(), Kiid::default()], vec![1, 2]).is_err());
+        let repeated = vec![ids[0].clone(); 2];
+        assert!(indexed_geometry("GetBoundingBox", &repeated, ids.to_vec(), vec![1, 2]).is_err());
     }
 }

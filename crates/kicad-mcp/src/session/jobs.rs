@@ -15,19 +15,25 @@ impl Session {
     ///
     /// Runs `prepare` (such as creating output directories) only after
     /// verifying the document is saved and opened so rejected exports leave no
-    /// filesystem side effects.
-    pub(crate) fn run_export_job(
+    /// filesystem side effects. Returns the prepared resources alongside the
+    /// response so callers can verify the job's files before releasing them.
+    pub(crate) fn run_export_job<T>(
         &mut self,
         doc: &DocumentSpecifier,
-        prepare: impl FnOnce() -> Result<()>,
-        job: impl FnOnce(&mut Client, &DocumentSpecifier) -> kicad_ipc_client::Result<RunJobResponse>,
-    ) -> Result<RunJobResponse> {
+        prepare: impl FnOnce() -> Result<T>,
+        job: impl FnOnce(
+            &mut Client,
+            &DocumentSpecifier,
+            &T,
+        ) -> kicad_ipc_client::Result<RunJobResponse>,
+    ) -> Result<(RunJobResponse, T)> {
         let timeout = self.long_op_timeout(Duration::from_secs(60));
         if !self.config.headless {
-            prepare()?;
-            return Ok(self
+            let prepared = prepare()?;
+            let response = self
                 .client()?
-                .with_timeout(timeout, |client| job(client, doc))?);
+                .with_timeout(timeout, |client| job(client, doc, &prepared))?;
+            return Ok((response, prepared));
         }
         let path = self.doc_file_path(doc)?;
         let modified_state = self.document_modified_state(doc)?;
@@ -42,8 +48,8 @@ impl Session {
         if doc.r#type() == DocumentType::DoctypeSchematic || doc.identifier.is_some() {
             saved.identifier.clone_from(&doc.identifier);
         }
-        prepare()?;
-        Ok(job(&mut exporter, &saved)?)
+        let prepared = prepare()?;
+        Ok((job(&mut exporter, &saved, &prepared)?, prepared))
     }
 
     /// Timeout for long-running IPC jobs (exports, sync, DRC/ERC, zone fills):

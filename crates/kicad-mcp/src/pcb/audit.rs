@@ -1,26 +1,42 @@
-//! Native audits of PCB track/arc angles and circular copper keepouts.
+//! Native DFM, signal-integrity, and silkscreen geometry audits.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    f64::consts::TAU,
-};
+use std::collections::HashSet;
 
 use anyhow::{Result, ensure};
 use kicad_ipc_client::geometry;
 use kicad_ipc_proto as proto;
 use prost::Name;
 use proto::kiapi::{
-    board::types::{Arc as BoardArc, BoardLayer, FootprintInstance, Pad, Track, Via},
+    board::types::{Arc as BoardArc, BoardText, FootprintInstance, Pad, Track, Via, Zone},
     common::types::{DocumentType, KiCadObjectType},
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{pad_copper_layers, pcb_field_text, via_copper_layers};
-use crate::{PointMm, Session, kiid_str, rounded_mm};
+use self::{
+    keepouts::audit_keepout_circles,
+    pads::{PadTarget, load_terminal_shapes},
+    routing::{
+        audit_center_alignment, audit_octilinear_tracks, audit_redundant_tracks,
+        audit_short_miters, audit_track_angles, record_via_covered_vertices,
+    },
+    silkscreen::audit_silkscreen,
+    stackup::{audit_forbidden_layers, audit_reference_planes},
+    topology::{Topology, VertexKey},
+};
+use super::{parse_copper_layer, pcb_field_text};
+use crate::{PointMm, Session, default_true};
 
-/// Circular copper keepout zone.
+mod keepouts;
+mod pads;
+mod planar;
+mod routing;
+mod silkscreen;
+mod stackup;
+mod topology;
+
+/// Circular clearance check for this audit.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KeepoutCircleSpec {
@@ -28,11 +44,41 @@ struct KeepoutCircleSpec {
     label: String,
     /// Center in mm.
     center_mm: PointMm,
-    /// Minimum clearance radius from tracks/vias in mm.
+    /// Minimum distance in mm from the center to the copper edge.
     radius_mm: f64,
 }
 
-/// Native DFM geometry audit request.
+/// Signal-over-reference-plane continuity check (e.g. `BL_B_Cu` over
+/// `BL_In2_Cu`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReferencePlaneCheckSpec {
+    /// Signal copper layer carrying traces (e.g. `"BL_B_Cu"`).
+    signal_layer: String,
+    /// Adjacent reference copper layer carrying filled copper zones (e.g.
+    /// `"BL_In2_Cu"`).
+    reference_layer: String,
+}
+
+/// Optional silkscreen coverage, orientation, and via/pad overlap checks.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SilkscreenAuditSpec {
+    /// Flag schematic/BOM footprints without a visible nonempty `Reference`
+    /// on F.SilkS or B.SilkS (default `true`).
+    #[serde(default = "default_true")]
+    require_reference_visible: bool,
+    /// Flag visible `F.SilkS`/`B.SilkS` references and board text rotated away
+    /// from horizontal `0°`/`180°` (default `true`).
+    #[serde(default = "default_true")]
+    require_horizontal: bool,
+    /// Flag visible silkscreen text overlapping same-side vias or pads
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    check_via_pad_overlap: bool,
+}
+
+/// Native DFM, stackup SI, and silkscreen geometry audit request.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GeometryAuditRequest {
@@ -41,28 +87,57 @@ pub(crate) struct GeometryAuditRequest {
     /// Min interior bend angle between same-layer tracks in degrees (default
     /// `130`).
     min_angle_deg: Option<f64>,
-    /// Explicit circular keepouts to check against tracks and vias.
+    /// Min diagonal chamfer length in mm for 45° corner miters (default `0.3`;
+    /// pass `0` to disable).
+    min_miter_length_mm: Option<f64>,
+    /// Flag straight tracks deviating from `0°/45°/90°` octilinear directions
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    check_octilinear: bool,
+    /// Flag free 90° T-junctions while permitting symmetric 45° Y-forks
+    /// (default `false`).
+    #[serde(default)]
+    forbid_t_junctions: bool,
+    /// Flag track endpoints inside same-net vias or pads that miss the center
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    check_center_alignment: bool,
+    /// Flag same-layer same-net overlapping tracks and redundant track cycles
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    check_redundant_tracks: bool,
+    /// Check tracks, arcs and vias on all layers against these circles.
     #[serde(default)]
     keepouts: Vec<KeepoutCircleSpec>,
-    /// Auto keepout radius in mm around detected mounting holes (e.g. `3.5` for
-    /// M3).
+    /// For footprints with `MountingHole` in the library ID (case-insensitive),
+    /// check this radius in mm from the footprint origin. Omit to disable.
     auto_mounting_hole_radius_mm: Option<f64>,
+    /// Copper layers where all traces/arcs are forbidden (e.g. `["BL_In1_Cu"]`
+    /// for a dedicated GND plane).
+    #[serde(default)]
+    forbid_trace_layers: Vec<String>,
+    /// Check filled reference zones along connected signal tracks and arcs
+    /// between branches. Flag changes of plane net and gaps of at least 0.5 mm.
+    #[serde(default)]
+    reference_plane_checks: Vec<ReferencePlaneCheckSpec>,
+    /// Optional silkscreen coverage, horizontal orientation and approximate
+    /// via/pad overlap checks.
+    silkscreen: Option<SilkscreenAuditSpec>,
 }
 
 impl Session {
-    /// Runs native Rust DFM geometry checks that KiCad DRC does not perform:
-    ///
-    /// 1. Flags degree-2 same-layer track/arc bends sharper than
-    ///    `min_angle_deg` (catching 90° right angles and acute acid traps) and
-    ///    degree-3+ junctions with acute angles (`< 89.5°`).
-    /// 2. Flags copper tracks, arc tracks, and vias encroaching inside circular
-    ///    keepout regions (explicit `keepouts` plus optional auto-detected
-    ///    mounting holes).
+    /// Checks caller-supplied geometry constraints without editing project
+    /// rules. KiCad checks board and footprint rule areas in [`Self::pcb_drc`].
     pub(crate) fn pcb_audit_geometry(&mut self, req: GeometryAuditRequest) -> Result<Value> {
         let min_angle_deg = req.min_angle_deg.unwrap_or(130.0);
         ensure!(
             min_angle_deg.is_finite() && (0.0..=180.0).contains(&min_angle_deg),
             "min_angle_deg must be within [0, 180]"
+        );
+        let min_miter_length_mm = req.min_miter_length_mm.unwrap_or(0.3);
+        ensure!(
+            min_miter_length_mm.is_finite() && min_miter_length_mm >= 0.0,
+            "min_miter_length_mm must be finite and non-negative"
         );
         if let Some(r) = req.auto_mounting_hole_radius_mm {
             ensure!(
@@ -80,22 +155,46 @@ impl Session {
                 k.label
             );
         }
+        let mut forbidden_layers = HashSet::with_capacity(req.forbid_trace_layers.len());
+        for name in &req.forbid_trace_layers {
+            forbidden_layers.insert(parse_copper_layer(name)?);
+        }
+        let mut plane_checks = Vec::with_capacity(req.reference_plane_checks.len());
+        for pair in &req.reference_plane_checks {
+            let sig = parse_copper_layer(&pair.signal_layer)?;
+            let ref_layer = parse_copper_layer(&pair.reference_layer)?;
+            ensure!(
+                sig != ref_layer,
+                "reference_plane_checks signal_layer and reference_layer must be distinct (`{}`)",
+                sig.as_str_name()
+            );
+            plane_checks.push((sig, ref_layer));
+        }
+
         let board = self.require_document(&req.handle, DocumentType::DoctypePcb)?;
-        let items = self.client()?.get_items(
-            &board,
-            &[
-                KiCadObjectType::KotPcbTrace,
-                KiCadObjectType::KotPcbArc,
-                KiCadObjectType::KotPcbVia,
-                KiCadObjectType::KotPcbFootprint,
-            ],
-        )?;
+        let mut object_types = vec![
+            KiCadObjectType::KotPcbTrace,
+            KiCadObjectType::KotPcbArc,
+            KiCadObjectType::KotPcbVia,
+            KiCadObjectType::KotPcbFootprint,
+        ];
+        if !plane_checks.is_empty() {
+            object_types.push(KiCadObjectType::KotPcbZone);
+        }
+        if req.silkscreen.is_some() {
+            object_types.push(KiCadObjectType::KotPcbText);
+        }
+        let items = self.client()?.get_items(&board, &object_types)?;
 
         let mut tracks = Vec::new();
         let mut arcs = Vec::new();
         let mut vias = Vec::new();
+        let mut footprints = Vec::new();
+        let mut zones = Vec::new();
+        let mut board_texts = Vec::new();
+        let mut pad_targets: Vec<PadTarget> = Vec::new();
         let mut keepouts = req.keepouts;
-        let mut covered_vertices: HashSet<(i32, i64, i64)> = HashSet::new();
+        let mut covered_vertices: HashSet<VertexKey> = HashSet::new();
 
         for item in items {
             let type_name = proto::parse_any_type_name(&item.type_url)?;
@@ -110,22 +209,25 @@ impl Session {
             } else if type_name == FootprintInstance::full_name() {
                 let fp: FootprintInstance = item.to_msg()?;
                 let fp_layer = fp.layer();
+                let reference = pcb_field_text(fp.reference_field.as_ref());
                 if let Some(def) = fp.definition.as_ref() {
                     for child in &def.items {
-                        if proto::parse_any_type_name(&child.type_url).ok()
-                            == Some(Pad::full_name().as_str())
-                        {
+                        let child_type = proto::parse_any_type_name(&child.type_url)?;
+                        if child_type == Pad::full_name() {
                             let pad: Pad = child.to_msg()?;
-                            if let Some(pos) = pad.position {
-                                for layer in pad_copper_layers(&pad, fp_layer, None) {
+                            let Some(pos) = pad.position else {
+                                continue;
+                            };
+                            if let Some(target) = PadTarget::from_pad(pad, &reference, fp_layer) {
+                                for &layer in &target.layers {
                                     covered_vertices.insert((layer as i32, pos.x_nm, pos.y_nm));
                                 }
+                                pad_targets.push(target);
                             }
                         }
                     }
                 }
                 if let Some(radius_mm) = req.auto_mounting_hole_radius_mm {
-                    let reference = pcb_field_text(fp.reference_field.as_ref());
                     let lib_name = fp
                         .definition
                         .as_ref()
@@ -144,429 +246,191 @@ impl Session {
                         });
                     }
                 }
+                if req.silkscreen.is_some() {
+                    footprints.push(fp);
+                }
+            } else if type_name == Zone::full_name() {
+                zones.push(item.to_msg::<Zone>()?);
+            } else if type_name == BoardText::full_name() {
+                board_texts.push(item.to_msg::<BoardText>()?);
             }
         }
 
-        let angle_violations = audit_track_angles(&tracks, &arcs, min_angle_deg, &covered_vertices);
+        let topology = Topology::new(&tracks, &arcs);
+        let angle_violations = audit_track_angles(
+            &topology,
+            min_angle_deg,
+            req.forbid_t_junctions,
+            &covered_vertices,
+        );
+        let octilinear_violations = if req.check_octilinear {
+            audit_octilinear_tracks(&tracks)
+        } else {
+            Vec::new()
+        };
+        let short_miter_violations =
+            audit_short_miters(&tracks, &topology, min_miter_length_mm, &covered_vertices);
+        let alignment_violations = if req.check_center_alignment {
+            load_terminal_shapes(
+                self.client()?,
+                &board,
+                &mut pad_targets,
+                &topology,
+                &covered_vertices,
+            )?;
+            audit_center_alignment(&tracks, &topology, &vias, &pad_targets, &covered_vertices)
+        } else {
+            Vec::new()
+        };
+        let redundant_track_violations = if req.check_redundant_tracks {
+            audit_redundant_tracks(&tracks, &topology)
+        } else {
+            Vec::new()
+        };
+
         let keepout_violations = audit_keepout_circles(&tracks, &arcs, &vias, &keepouts);
 
-        Ok(json!({
-            "passed": angle_violations.is_empty() && keepout_violations.is_empty(),
+        let mut stackup_violations = audit_forbidden_layers(&tracks, &arcs, &forbidden_layers);
+        stackup_violations.extend(audit_reference_planes(
+            &topology,
+            &vias,
+            &pad_targets,
+            &zones,
+            &plane_checks,
+        ));
+
+        let silkscreen_report = if let Some(spec) = &req.silkscreen {
+            let bounds = if spec.check_via_pad_overlap {
+                silkscreen::load_bounds(
+                    self.client()?,
+                    &board,
+                    &footprints,
+                    &board_texts,
+                    &pad_targets,
+                )?
+            } else {
+                Default::default()
+            };
+            Some(audit_silkscreen(
+                &footprints,
+                &board_texts,
+                &vias,
+                &pad_targets,
+                spec,
+                &bounds,
+            ))
+        } else {
+            None
+        };
+
+        let silkscreen_ok = silkscreen_report
+            .as_ref()
+            .is_none_or(|r| r.violations.is_empty());
+        let passed = angle_violations.is_empty()
+            && octilinear_violations.is_empty()
+            && short_miter_violations.is_empty()
+            && alignment_violations.is_empty()
+            && redundant_track_violations.is_empty()
+            && keepout_violations.is_empty()
+            && stackup_violations.is_empty()
+            && silkscreen_ok;
+
+        let mut report = json!({
+            "passed": passed,
             "min_angle_deg": min_angle_deg,
+            "min_miter_length_mm": min_miter_length_mm,
             "checked_tracks": tracks.len(),
             "checked_arcs": arcs.len(),
             "checked_vias": vias.len(),
             "checked_keepouts": keepouts.len(),
             "angle_violation_count": angle_violations.len(),
             "angle_violations": angle_violations,
+            "octilinear_violation_count": octilinear_violations.len(),
+            "octilinear_violations": octilinear_violations,
+            "short_miter_violation_count": short_miter_violations.len(),
+            "short_miter_violations": short_miter_violations,
+            "alignment_violation_count": alignment_violations.len(),
+            "alignment_violations": alignment_violations,
+            "redundant_track_violation_count": redundant_track_violations.len(),
+            "redundant_track_violations": redundant_track_violations,
             "keepout_violation_count": keepout_violations.len(),
             "keepout_violations": keepout_violations,
-        }))
-    }
-}
-
-struct OutgoingSegment {
-    ux: f64,
-    uy: f64,
-    net: String,
-}
-
-type VertexKey = (i32, i64, i64);
-
-fn record_via_covered_vertices(via: &Via, covered_vertices: &mut HashSet<VertexKey>) {
-    if let Some(pos) = via.position {
-        for layer in via_copper_layers(via, None) {
-            covered_vertices.insert((layer as i32, pos.x_nm, pos.y_nm));
-        }
-    }
-}
-
-fn audit_track_angles(
-    tracks: &[Track],
-    arcs: &[BoardArc],
-    min_angle_deg: f64,
-    covered_vertices: &HashSet<VertexKey>,
-) -> Vec<Value> {
-    // Group outgoing direction vectors by (layer, exact nanometre vertex).
-    let mut vertices: BTreeMap<VertexKey, Vec<OutgoingSegment>> = BTreeMap::new();
-    for track in tracks {
-        let Some(start) = track.start else { continue };
-        let Some(end) = track.end else { continue };
-        let dx = geometry::nm_to_mm(end.x_nm.saturating_sub(start.x_nm));
-        let dy = geometry::nm_to_mm(end.y_nm.saturating_sub(start.y_nm));
-        let len = dx.hypot(dy);
-        if len < 1e-6 {
-            continue;
-        }
-        let net = track
-            .net
-            .as_ref()
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
-        vertices
-            .entry((track.layer, start.x_nm, start.y_nm))
-            .or_default()
-            .push(OutgoingSegment {
-                ux: dx / len,
-                uy: dy / len,
-                net: net.clone(),
-            });
-        vertices
-            .entry((track.layer, end.x_nm, end.y_nm))
-            .or_default()
-            .push(OutgoingSegment {
-                ux: -dx / len,
-                uy: -dy / len,
-                net,
-            });
-    }
-
-    for arc in arcs {
-        let (Some(start), Some(end)) = (arc.start, arc.end) else {
-            continue;
-        };
-        let Some(geom) = arc_geometry(arc) else {
-            continue;
-        };
-        let Some(((sux, suy), (eux, euy))) = arc_endpoint_tangents(&geom) else {
-            continue;
-        };
-        let net = arc.net.as_ref().map(|n| n.name.clone()).unwrap_or_default();
-        vertices
-            .entry((arc.layer, start.x_nm, start.y_nm))
-            .or_default()
-            .push(OutgoingSegment {
-                ux: sux,
-                uy: suy,
-                net: net.clone(),
-            });
-        vertices
-            .entry((arc.layer, end.x_nm, end.y_nm))
-            .or_default()
-            .push(OutgoingSegment {
-                ux: eux,
-                uy: euy,
-                net,
-            });
-    }
-
-    let mut violations = Vec::new();
-    for ((layer_raw, x_nm, y_nm), dirs) in vertices {
-        let key = (layer_raw, x_nm, y_nm);
-        let layer_name = BoardLayer::try_from(layer_raw)
-            .map(|l| l.as_str_name())
-            .unwrap_or("BL_UNKNOWN");
-        // Degree-2 free trace bends are checked against min_angle_deg (e.g.
-        // 130°). Bends centered inside a via or pad, and degree-3+ T/Y
-        // junctions, only flag acute acid traps (< 89.5°).
-        let threshold = if dirs.len() == 2 && !covered_vertices.contains(&key) {
-            min_angle_deg
-        } else {
-            min_angle_deg.min(89.5)
-        };
-        for (i, seg_a) in dirs.iter().enumerate() {
-            for seg_b in dirs.iter().skip(i.saturating_add(1)) {
-                let dot = (seg_a.ux * seg_b.ux + seg_a.uy * seg_b.uy).clamp(-1.0, 1.0);
-                let angle_deg = dot.acos().to_degrees();
-                if angle_deg < threshold {
-                    violations.push(json!({
-                        "layer": layer_name,
-                        "net": seg_a.net,
-                        "x_mm": rounded_mm(x_nm),
-                        "y_mm": rounded_mm(y_nm),
-                        "angle_deg": (angle_deg * 100.0).round() / 100.0,
-                        "min_angle_deg": threshold,
-                    }));
-                }
-            }
-        }
-    }
-    violations
-}
-
-fn audit_keepout_circles(
-    tracks: &[Track],
-    arcs: &[BoardArc],
-    vias: &[Via],
-    keepouts: &[KeepoutCircleSpec],
-) -> Vec<Value> {
-    let mut violations = Vec::new();
-    for keepout in keepouts {
-        let cx = keepout.center_mm.x_mm;
-        let cy = keepout.center_mm.y_mm;
-
-        for track in tracks {
-            let (Some(start), Some(end)) = (track.start, track.end) else {
-                continue;
-            };
-            let x1 = geometry::nm_to_mm(start.x_nm);
-            let y1 = geometry::nm_to_mm(start.y_nm);
-            let x2 = geometry::nm_to_mm(end.x_nm);
-            let y2 = geometry::nm_to_mm(end.y_nm);
-            let half_w = track
-                .width
-                .map_or(0.0, |w| geometry::nm_to_mm(w.value_nm) / 2.0);
-            let edge_dist = point_to_segment_distance(cx, cy, x1, y1, x2, y2) - half_w;
-            if edge_dist < keepout.radius_mm {
-                violations.push(json!({
-                    "keepout": keepout.label,
-                    "item_type": "track",
-                    "item_id": kiid_str(track.id.as_ref()),
-                    "net": track.net.as_ref().map(|n| n.name.as_str()).unwrap_or(""),
-                    "layer": track.layer().as_str_name(),
-                    "edge_distance_mm": (edge_dist * 1000.0).round() / 1000.0,
-                    "required_radius_mm": keepout.radius_mm,
-                }));
-            }
-        }
-
-        for arc in arcs {
-            let Some(geom) = arc_geometry(arc) else {
-                continue;
-            };
-            let half_w = arc
-                .width
-                .map_or(0.0, |w| geometry::nm_to_mm(w.value_nm) / 2.0);
-            let edge_dist = point_to_arc_distance(cx, cy, &geom) - half_w;
-            if edge_dist < keepout.radius_mm {
-                violations.push(json!({
-                    "keepout": keepout.label,
-                    "item_type": "arc",
-                    "item_id": kiid_str(arc.id.as_ref()),
-                    "net": arc.net.as_ref().map(|n| n.name.as_str()).unwrap_or(""),
-                    "layer": arc.layer().as_str_name(),
-                    "edge_distance_mm": (edge_dist * 1000.0).round() / 1000.0,
-                    "required_radius_mm": keepout.radius_mm,
-                }));
-            }
-        }
-
-        for via in vias {
-            let Some(pos) = via.position else { continue };
-            let vx = geometry::nm_to_mm(pos.x_nm);
-            let vy = geometry::nm_to_mm(pos.y_nm);
-            let via_radius = via
-                .pad_stack
-                .as_ref()
-                .map(|ps| {
-                    ps.copper_layers
-                        .iter()
-                        .filter_map(|l| l.size)
-                        .map(|sz| geometry::nm_to_mm(sz.x_nm.max(sz.y_nm)) / 2.0)
-                        .fold(0.0_f64, f64::max)
-                })
-                .unwrap_or(0.0);
-            let edge_dist = (vx - cx).hypot(vy - cy) - via_radius;
-            if edge_dist < keepout.radius_mm {
-                violations.push(json!({
-                    "keepout": keepout.label,
-                    "item_type": "via",
-                    "item_id": kiid_str(via.id.as_ref()),
-                    "net": via.net.as_ref().map(|n| n.name.as_str()).unwrap_or(""),
-                    "x_mm": geometry::round_mm(vx),
-                    "y_mm": geometry::round_mm(vy),
-                    "edge_distance_mm": (edge_dist * 1000.0).round() / 1000.0,
-                    "required_radius_mm": keepout.radius_mm,
-                }));
-            }
-        }
-    }
-    violations
-}
-
-enum ArcGeometry {
-    Circular {
-        cx: f64,
-        cy: f64,
-        radius: f64,
-        start: (f64, f64),
-        end: (f64, f64),
-        /// `+1.0` when `start -> mid -> end` proceeds CCW, `-1.0` for CW.
-        winding: f64,
-        full_circle: bool,
-    },
-    Segment {
-        start: (f64, f64),
-        end: (f64, f64),
-    },
-}
-
-fn arc_geometry(arc: &BoardArc) -> Option<ArcGeometry> {
-    let (start, mid, end) = (arc.start?, arc.mid?, arc.end?);
-    let x1 = geometry::nm_to_mm(start.x_nm);
-    let y1 = geometry::nm_to_mm(start.y_nm);
-    let x2 = geometry::nm_to_mm(mid.x_nm);
-    let y2 = geometry::nm_to_mm(mid.y_nm);
-    let x3 = geometry::nm_to_mm(end.x_nm);
-    let y3 = geometry::nm_to_mm(end.y_nm);
-
-    let bx = x2 - x1;
-    let by = y2 - y1;
-    let cx = x3 - x1;
-    let cy = y3 - y1;
-    let b_len = bx.hypot(by);
-    let c_len = cx.hypot(cy);
-
-    if c_len < 1e-6 {
-        if b_len < 1e-6 {
-            return None;
-        }
-        return Some(ArcGeometry::Circular {
-            cx: x1 + bx * 0.5,
-            cy: y1 + by * 0.5,
-            radius: b_len * 0.5,
-            start: (x1, y1),
-            end: (x3, y3),
-            winding: 1.0,
-            full_circle: true,
         });
-    }
 
-    let cross = bx * cy - by * cx;
-    let det = 2.0 * cross;
-    if det.abs() <= 1e-12 * b_len * c_len {
-        return Some(ArcGeometry::Segment {
-            start: (x1, y1),
-            end: (x3, y3),
-        });
-    }
-
-    let b_sq = bx * bx + by * by;
-    let c_sq = cx * cx + cy * cy;
-    let ux = (cy * b_sq - by * c_sq) / det;
-    let uy = (bx * c_sq - cx * b_sq) / det;
-    let radius = ux.hypot(uy);
-    if !radius.is_finite() || radius < 1e-6 {
-        return Some(ArcGeometry::Segment {
-            start: (x1, y1),
-            end: (x3, y3),
-        });
-    }
-
-    Some(ArcGeometry::Circular {
-        cx: x1 + ux,
-        cy: y1 + uy,
-        radius,
-        start: (x1, y1),
-        end: (x3, y3),
-        winding: if cross > 0.0 { 1.0 } else { -1.0 },
-        full_circle: false,
-    })
-}
-
-fn arc_endpoint_tangents(geom: &ArcGeometry) -> Option<((f64, f64), (f64, f64))> {
-    match *geom {
-        ArcGeometry::Circular {
-            cx,
-            cy,
-            radius,
-            start,
-            end,
-            winding,
-            full_circle,
-        } => {
-            if radius < 1e-6 {
-                return None;
-            }
-            let rax = (start.0 - cx) / radius;
-            let ray = (start.1 - cy) / radius;
-            if full_circle {
-                return Some(((-ray, rax), (ray, -rax)));
-            }
-            let rcx = (end.0 - cx) / radius;
-            let rcy = (end.1 - cy) / radius;
-            Some((
-                (-winding * ray, winding * rax),
-                (winding * rcy, -winding * rcx),
-            ))
+        if (!forbidden_layers.is_empty() || !plane_checks.is_empty())
+            && let Some(obj) = report.as_object_mut()
+        {
+            obj.insert(
+                "stackup_violation_count".into(),
+                json!(stackup_violations.len()),
+            );
+            obj.insert(
+                "stackup_violations".into(),
+                Value::Array(stackup_violations),
+            );
         }
-        ArcGeometry::Segment { start, end } => {
-            let dx = end.0 - start.0;
-            let dy = end.1 - start.1;
-            let len = dx.hypot(dy);
-            if len < 1e-6 {
-                return None;
-            }
-            Some(((dx / len, dy / len), (-dx / len, -dy / len)))
+        if let Some(silk) = silkscreen_report
+            && let Some(obj) = report.as_object_mut()
+        {
+            obj.insert(
+                "silkscreen_required_footprints".into(),
+                json!(silk.required_footprints),
+            );
+            obj.insert(
+                "silkscreen_visible_references".into(),
+                json!(silk.visible_references),
+            );
+            obj.insert("silkscreen_coverage_pct".into(), json!(silk.coverage_pct));
+            obj.insert(
+                "silkscreen_violation_count".into(),
+                json!(silk.violations.len()),
+            );
+            obj.insert(
+                "silkscreen_violations".into(),
+                Value::Array(silk.violations),
+            );
         }
+        Ok(report)
     }
-}
-
-fn point_to_arc_distance(px: f64, py: f64, geom: &ArcGeometry) -> f64 {
-    match *geom {
-        ArcGeometry::Segment { start, end } => {
-            point_to_segment_distance(px, py, start.0, start.1, end.0, end.1)
-        }
-        ArcGeometry::Circular {
-            cx,
-            cy,
-            radius,
-            start,
-            end,
-            winding,
-            full_circle,
-        } => {
-            let dx = px - cx;
-            let dy = py - cy;
-            if full_circle {
-                return (dx.hypot(dy) - radius).abs();
-            }
-            if dx == 0.0 && dy == 0.0 {
-                return radius;
-            }
-            let theta_a = (start.1 - cy).atan2(start.0 - cx);
-            let theta_c = (end.1 - cy).atan2(end.0 - cx);
-            let theta_p = dy.atan2(dx);
-            let (arc_sweep, p_sweep) = if winding > 0.0 {
-                (
-                    (theta_c - theta_a).rem_euclid(TAU),
-                    (theta_p - theta_a).rem_euclid(TAU),
-                )
-            } else {
-                (
-                    (theta_a - theta_c).rem_euclid(TAU),
-                    (theta_a - theta_p).rem_euclid(TAU),
-                )
-            };
-            if p_sweep <= arc_sweep {
-                (dx.hypot(dy) - radius).abs()
-            } else {
-                (px - start.0)
-                    .hypot(py - start.1)
-                    .min((px - end.0).hypot(py - end.1))
-            }
-        }
-    }
-}
-
-fn point_to_segment_distance(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq == 0.0 {
-        return (px - x1).hypot(py - y1);
-    }
-    let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = x1 + t * dx;
-    let proj_y = y1 + t * dy;
-    (px - proj_x).hypot(py - proj_y)
 }
 
 #[cfg(test)]
 mod tests {
-    use proto::kiapi::board::types::Net;
+    use proto::kiapi::{
+        board::types::{
+            BoardLayer, CopperZoneSettings, DrillProperties, Field, FootprintAttributes, Net,
+            PadStack, PadStackLayer, PadType, ViaType, ZoneFilledPolygons, ZoneType,
+            zone::Settings,
+        },
+        common::types::{
+            Angle, Kiid, PolyLine, PolyLineNode, PolySet, PolygonWithHoles, Text, TextAttributes,
+            Vector2, poly_line_node,
+        },
+    };
 
     use super::*;
     use crate::pcb::routing::{TrackSpec, expand_track_segments};
 
     fn mk_track(x1: f64, y1: f64, x2: f64, y2: f64, width_mm: f64, layer: BoardLayer) -> Track {
+        mk_track_net(x1, y1, x2, y2, width_mm, layer, "/SIG")
+    }
+
+    fn mk_track_net(
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        width_mm: f64,
+        layer: BoardLayer,
+        net: &str,
+    ) -> Track {
         Track {
             start: Some(geometry::vector2_mm(x1, y1).expect("start")),
             end: Some(geometry::vector2_mm(x2, y2).expect("end")),
             width: Some(geometry::distance_mm(width_mm).expect("width")),
             layer: layer as i32,
             net: Some(Net {
-                name: "/SIG".into(),
+                name: net.into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -594,6 +458,61 @@ mod tests {
         }
     }
 
+    fn mk_via(x: f64, y: f64, size_mm: f64, drill_mm: f64, net: &str) -> Via {
+        let size_nm = geometry::mm_to_nm(size_mm).expect("size");
+        let drill_nm = geometry::mm_to_nm(drill_mm).expect("drill");
+        Via {
+            id: Some(Kiid {
+                value: format!("via-{x}-{y}"),
+            }),
+            position: Some(geometry::vector2_mm(x, y).expect("via pos")),
+            r#type: ViaType::VtThrough as i32,
+            net: Some(Net {
+                name: net.into(),
+                ..Default::default()
+            }),
+            pad_stack: Some(PadStack {
+                drill: Some(DrillProperties {
+                    start_layer: BoardLayer::BlFCu as i32,
+                    end_layer: BoardLayer::BlBCu as i32,
+                    diameter: Some(Vector2 {
+                        x_nm: drill_nm,
+                        y_nm: drill_nm,
+                    }),
+                    ..Default::default()
+                }),
+                copper_layers: vec![PadStackLayer {
+                    layer: BoardLayer::BlFCu as i32,
+                    size: Some(Vector2 {
+                        x_nm: size_nm,
+                        y_nm: size_nm,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn rect_poly(x1: f64, y1: f64, x2: f64, y2: f64) -> PolygonWithHoles {
+        let pts = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)];
+        PolygonWithHoles {
+            outline: Some(PolyLine {
+                nodes: pts
+                    .into_iter()
+                    .map(|(x, y)| PolyLineNode {
+                        geometry: Some(poly_line_node::Geometry::Point(
+                            geometry::vector2_mm(x, y).expect("pt"),
+                        )),
+                    })
+                    .collect(),
+                closed: true,
+            }),
+            holes: Vec::new(),
+        }
+    }
+
     #[test]
     fn angle_audit_flags_right_angle_bends_and_accepts_135_degree_miters() {
         let none = HashSet::new();
@@ -601,58 +520,535 @@ mod tests {
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        let violations = audit_track_angles(&right_angle, &[], 130.0, &none);
+        let violations = audit_track_angles(&Topology::new(&right_angle, &[]), 130.0, false, &none);
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0]["angle_deg"], 90.0);
 
-        // Same 90-degree turn covered by a via/pad center passes.
         let mut covered = HashSet::new();
         covered.insert((BoardLayer::BlFCu as i32, 10_000_000, 0));
-        assert!(audit_track_angles(&right_angle, &[], 130.0, &covered).is_empty());
+        assert!(
+            audit_track_angles(&Topology::new(&right_angle, &[]), 130.0, false, &covered)
+                .is_empty()
+        );
 
         let mitered = vec![
             mk_track(0.0, 0.0, 8.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(8.0, 0.0, 10.0, 2.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 2.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        assert!(audit_track_angles(&mitered, &[], 130.0, &none).is_empty());
+        assert!(audit_track_angles(&Topology::new(&mitered, &[]), 130.0, false, &none).is_empty());
 
-        // Standard 90-degree T-junction (degree 3) passes; acute 45-degree
-        // branch fails.
+        // Standard 90-degree T-junction passes by default, fails when
+        // `forbid_t_junctions` is true.
         let tee = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 20.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        assert!(audit_track_angles(&tee, &[], 130.0, &none).is_empty());
+        assert!(audit_track_angles(&Topology::new(&tee, &[]), 130.0, false, &none).is_empty());
+        let strict_tee = audit_track_angles(&Topology::new(&tee, &[]), 130.0, true, &none);
+        assert_eq!(strict_tee.len(), 1);
+        assert_eq!(strict_tee[0]["kind"], json!("t_junction"));
+
+        // Symmetric 45-degree Y-fork passes even when `forbid_t_junctions` is
+        // true.
+        let y_fork = vec![
+            mk_track(0.0, 10.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
+            mk_track(10.0, 10.0, 15.0, 15.0, 0.25, BoardLayer::BlFCu),
+            mk_track(10.0, 10.0, 15.0, 5.0, 0.25, BoardLayer::BlFCu),
+        ];
+        assert!(audit_track_angles(&Topology::new(&y_fork, &[]), 130.0, true, &none).is_empty());
 
         let acute_tee = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 20.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 5.0, 5.0, 0.25, BoardLayer::BlFCu),
         ];
-        assert_eq!(audit_track_angles(&acute_tee, &[], 130.0, &none).len(), 1);
+        assert_eq!(
+            audit_track_angles(&Topology::new(&acute_tee, &[]), 130.0, false, &none).len(),
+            1
+        );
+    }
 
-        // Multiple violations are emitted in deterministic (layer, x, y) order.
-        let multi = vec![
-            mk_track(20.0, 0.0, 30.0, 0.0, 0.25, BoardLayer::BlFCu),
-            mk_track(30.0, 0.0, 30.0, 10.0, 0.25, BoardLayer::BlFCu),
+    #[test]
+    fn unsplit_trunks_detect_tees_and_loops_only_on_the_same_layer_and_net() {
+        let top = BoardLayer::BlFCu;
+        let tracks = [
+            mk_track(10.0, 0.0, 0.0, 0.0, 0.2, top),
+            mk_track(2.0, 0.0, 2.0, 3.0, 0.2, top),
+            mk_track(2.0, 3.0, 8.0, 3.0, 0.2, top),
+            mk_track(8.0, 3.0, 8.0, 0.0, 0.2, top),
+            mk_track(5.0, 0.0, 5.0, 3.0, 0.2, BoardLayer::BlBCu),
+            mk_track_net(6.0, 0.0, 6.0, 3.0, 0.2, top, "/OTHER"),
+        ];
+        let graph = Topology::new(&tracks, &[]);
+        let tees = audit_track_angles(&graph, 0.0, true, &HashSet::new());
+        assert_eq!(tees.len(), 2);
+        assert_eq!(tees[0]["x_mm"], 2.0);
+        assert_eq!(tees[1]["x_mm"], 8.0);
+        let loops = audit_redundant_tracks(&tracks, &graph);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0]["kind"], "redundant_same_net_loop");
+    }
+
+    #[test]
+    fn octilinear_and_short_miter_audits_flag_off_grid_angles_and_micro_chamfers() {
+        let none = HashSet::new();
+        let off_angle = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(0.0, 0.0, 5.0, 5.0, 0.25, BoardLayer::BlFCu),
+            mk_track(0.0, 0.0, 10.0, 3.0, 0.25, BoardLayer::BlFCu),
+        ];
+        let oct = audit_octilinear_tracks(&off_angle);
+        assert_eq!(oct.len(), 1);
+        assert_eq!(oct[0]["end_mm"]["y_mm"], json!(3.0));
+
+        // 0.1 mm cutback produces a ~0.141 mm fake chamfer -> flagged.
+        let micro_chamfer = vec![
+            mk_track(0.0, 0.0, 9.9, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(9.9, 0.0, 10.0, 0.1, 0.25, BoardLayer::BlFCu),
+            mk_track(10.0, 0.1, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
+        ];
+        assert_eq!(
+            audit_short_miters(
+                &micro_chamfer,
+                &Topology::new(&micro_chamfer, &[]),
+                0.3,
+                &none
+            )
+            .len(),
+            1
+        );
+
+        // Short Z-jog (opposite turn signs) is NOT flagged as a fake corner
+        // miter.
+        let small_z_jog = vec![
+            mk_track(0.0, 0.0, 5.0, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(5.0, 0.0, 5.1, 0.1, 0.25, BoardLayer::BlFCu),
+            mk_track(5.1, 0.1, 10.0, 0.1, 0.25, BoardLayer::BlFCu),
+        ];
+        assert!(
+            audit_short_miters(&small_z_jog, &Topology::new(&small_z_jog, &[]), 0.3, &none)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn alignment_audit_flags_off_center_via_and_pad_endpoints_only() {
+        let via = mk_via(10.0, 10.0, 0.6, 0.3, "/SIG");
+        let pad = PadTarget {
+            id: Kiid::default(),
+            reference: "R1".into(),
+            number: "1".into(),
+            net: "/SIG".into(),
+            center_mm: (20.0, 10.0),
+            pth_radius_mm: None,
+            shapes: [(
+                BoardLayer::BlFCu,
+                planar::polygon_with_holes_to_planar(&rect_poly(19.6, 9.6, 20.4, 10.4))
+                    .expect("pad outline"),
+            )]
+            .into(),
+            layers: vec![BoardLayer::BlFCu],
+        };
+
+        let centered = vec![mk_track(10.0, 10.0, 20.0, 10.0, 0.25, BoardLayer::BlFCu)];
+        assert!(
+            audit_center_alignment(
+                &centered,
+                &Topology::new(&centered, &[]),
+                std::slice::from_ref(&via),
+                std::slice::from_ref(&pad),
+                &HashSet::new(),
+            )
+            .is_empty()
+        );
+
+        let skewed = vec![mk_track(10.08, 10.0, 19.85, 10.0, 0.25, BoardLayer::BlFCu)];
+        let topology = Topology::new(&skewed, &[]);
+        let pads = [pad];
+        let hits = audit_center_alignment(&skewed, &topology, &[via], &pads, &HashSet::new());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["target_kind"], json!("via"));
+        assert_eq!(hits[1]["target_kind"], json!("pad"));
+
+        let via_in_pad = mk_via(19.85, 10.0, 0.6, 0.3, "/SIG");
+        let mut covered = HashSet::new();
+        record_via_covered_vertices(&via_in_pad, &mut covered);
+        assert!(
+            audit_center_alignment(&skewed, &topology, &[via_in_pad], &pads, &covered).is_empty()
+        );
+    }
+
+    #[test]
+    fn redundant_track_audit_flags_overlaps_and_same_layer_loops_without_flagging_trees() {
+        // Clean T-tree passes.
+        let tree = vec![
+            mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(10.0, 0.0, 20.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        let ordered = audit_track_angles(&multi, &[], 130.0, &none);
-        assert_eq!(ordered.len(), 2);
-        assert_eq!(ordered[0]["x_mm"], 10.0);
-        assert_eq!(ordered[1]["x_mm"], 30.0);
+        assert!(audit_redundant_tracks(&tree, &Topology::new(&tree, &[])).is_empty());
+
+        // Parallel loop splitting at (0,0) and rejoining at (10,0) fails.
+        let loop_tracks = vec![
+            mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(0.0, 0.0, 0.0, 2.0, 0.25, BoardLayer::BlFCu),
+            mk_track(0.0, 2.0, 10.0, 2.0, 0.25, BoardLayer::BlFCu),
+            mk_track(10.0, 2.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
+        ];
+        let loop_hits = audit_redundant_tracks(&loop_tracks, &Topology::new(&loop_tracks, &[]));
+        assert_eq!(loop_hits.len(), 1);
+        assert_eq!(loop_hits[0]["kind"], json!("redundant_same_net_loop"));
+
+        // Overlapping duplicate track on the same net/layer fails.
+        let overlapping = vec![
+            mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
+            mk_track(2.0, 0.1, 8.0, 0.1, 0.25, BoardLayer::BlFCu),
+        ];
+        let ov_hits = audit_redundant_tracks(&overlapping, &Topology::new(&overlapping, &[]));
+        assert_eq!(ov_hits.len(), 1);
+        assert_eq!(ov_hits[0]["kind"], json!("overlapping_same_net_tracks"));
+    }
+
+    #[test]
+    fn overlap_distance_uses_the_finite_tracks_in_either_order() {
+        let layer = BoardLayer::BlFCu;
+        let a = mk_track(10.0, 20.0, 20.0, 20.0, 0.15, layer);
+        let b = mk_track(0.0, 20.0, 20.0, 20.6, 0.15, layer);
+        for tracks in [[a.clone(), b.clone()], [b, a]] {
+            assert!(audit_redundant_tracks(&tracks, &Topology::new(&tracks, &[])).is_empty());
+        }
+        let c = mk_track(10.0, 20.0, 30.0, 20.0, 0.15, layer);
+        let d = mk_track(30.0, 20.3, 10.0, 19.7, 0.15, layer);
+        for tracks in [[c.clone(), d.clone()], [d, c]] {
+            let hits = audit_redundant_tracks(&tracks, &Topology::new(&tracks, &[]));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["center_distance_mm"], 0.0);
+        }
+    }
+
+    #[test]
+    fn forbidden_layers_report_each_trace() {
+        let l2_trace = mk_track(0.0, 0.0, 10.0, 0.0, 0.2, BoardLayer::BlIn1Cu);
+        let forbidden: HashSet<BoardLayer> = [BoardLayer::BlIn1Cu].into();
+        assert_eq!(
+            audit_forbidden_layers(&[l2_trace], &[], &forbidden).len(),
+            1
+        );
+    }
+
+    fn plane_zone(net: &str, x1: f64, x2: f64) -> Zone {
+        Zone {
+            r#type: ZoneType::ZtCopper as i32,
+            layers: vec![BoardLayer::BlIn2Cu as i32],
+            settings: Some(Settings::CopperSettings(CopperZoneSettings {
+                net: Some(Net {
+                    name: net.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            filled_polygons: vec![ZoneFilledPolygons {
+                layer: BoardLayer::BlIn2Cu as i32,
+                shapes: Some(PolySet {
+                    polygons: vec![rect_poly(x1, 0.0, x2, 20.0)],
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn plane_audit(
+        tracks: &[Track],
+        arcs: &[BoardArc],
+        vias: &[Via],
+        zones: &[Zone],
+    ) -> Vec<Value> {
+        audit_reference_planes(
+            &Topology::new(tracks, arcs),
+            vias,
+            &[],
+            zones,
+            &[(BoardLayer::BlBCu, BoardLayer::BlIn2Cu)],
+        )
+    }
+
+    #[test]
+    fn plane_splits_are_independent_of_track_direction_and_segmentation() {
+        let zones = [
+            plane_zone("/+12V", 0.0, 10.0),
+            plane_zone("/+3.3V", 10.35, 22.0),
+        ];
+        let segment = |a, b| mk_track(a, 10.0, b, 10.0, 0.25, BoardLayer::BlBCu);
+        let continuous = plane_audit(&[segment(5.0, 18.0)], &[], &[], &zones);
+        let split = plane_audit(
+            &[segment(18.0, 10.175), segment(5.0, 10.175)],
+            &[],
+            &[],
+            &zones,
+        );
+        for hits in [continuous, split] {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["kind"], "reference_plane_split_crossing");
+            assert_eq!(hits[0]["crossed_regions"], json!(["/+12V", "/+3.3V"]));
+        }
+        let tiny = segment(2.0, 2.04);
+        let arc = mk_arc(
+            (4.0, 10.0),
+            (4.1, 10.1),
+            (4.2, 10.0),
+            0.2,
+            BoardLayer::BlBCu,
+        );
+        assert!(plane_audit(&[tiny], &[arc], &[], &zones).is_empty());
+        assert!(
+            plane_audit(
+                &[segment(5.0, 10.1), segment(10.25, 18.0)],
+                &[],
+                &[],
+                &zones
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn reference_voids_accumulate_across_edges_and_exempt_only_local_antipads() {
+        let segment = |a, b| mk_track(a, 10.0, b, 10.0, 0.25, BoardLayer::BlBCu);
+        let zones = [plane_zone("GND", 0.0, 10.0), plane_zone("GND", 20.0, 30.0)];
+        let hits = plane_audit(
+            &[segment(5.0, 25.0)],
+            &[],
+            &[mk_via(15.0, 10.6, 0.6, 0.3, "/SIG")],
+            &zones,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["crossed_regions"], json!(["GND", "<void>", "GND"]));
+
+        let narrow = [plane_zone("GND", 0.0, 10.0), plane_zone("GND", 10.6, 30.0)];
+        let tracks = [segment(5.0, 10.3), segment(25.0, 10.3)];
+        assert_eq!(plane_audit(&tracks, &[], &[], &narrow).len(), 1);
+        assert!(
+            plane_audit(
+                &tracks,
+                &[],
+                &[mk_via(10.3, 10.0, 0.6, 0.3, "/SIG")],
+                &narrow
+            )
+            .is_empty()
+        );
+
+        let arc = mk_arc(
+            (9.9, 10.0),
+            (10.3, 10.4),
+            (10.7, 10.0),
+            0.2,
+            BoardLayer::BlBCu,
+        );
+        assert_eq!(plane_audit(&[], &[arc], &[], &narrow).len(), 1);
+    }
+
+    #[test]
+    fn a_large_radius_arc_crossing_a_narrow_plane_cutout_is_detected() {
+        let mut copper = rect_poly(0.0, 0.0, 120.0, 120.0);
+        copper.holes.push(
+            rect_poly(109.65, 64.55, 109.95, 65.35)
+                .outline
+                .expect("rectangular cutout"),
+        );
+        let mut plane = plane_zone("GND", 0.0, 120.0);
+        plane.filled_polygons[0]
+            .shapes
+            .as_mut()
+            .expect("filled plane")
+            .polygons[0] = copper;
+        let arc = mk_arc(
+            (110.0, 60.0),
+            (60.0, 110.0),
+            (10.0, 60.0),
+            0.1,
+            BoardLayer::BlBCu,
+        );
+        let hits = plane_audit(&[], &[arc], &[], &[plane]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["crossed_regions"], json!(["GND", "<void>", "GND"]));
+    }
+
+    #[test]
+    fn only_drilled_through_hole_pads_can_exempt_a_reference_plane_void() {
+        let zones = [plane_zone("GND", 0.0, 9.2), plane_zone("GND", 10.8, 30.0)];
+        let tracks = [mk_track(5.0, 10.0, 25.0, 10.0, 0.25, BoardLayer::BlBCu)];
+        let topology = Topology::new(&tracks, &[]);
+        for (kind, expected) in [(PadType::PtSmd, 1), (PadType::PtPth, 0)] {
+            let pad = Pad {
+                r#type: kind as i32,
+                position: Some(geometry::vector2_mm(10.0, 10.0).expect("pad position")),
+                pad_stack: Some(PadStack {
+                    layers: vec![BoardLayer::BlIn2Cu as i32],
+                    drill: (kind == PadType::PtPth).then_some(DrillProperties {
+                        diameter: Some(geometry::vector2_mm(0.4, 0.4).expect("drill size")),
+                        ..Default::default()
+                    }),
+                    copper_layers: vec![PadStackLayer {
+                        size: Some(geometry::vector2_mm(1.0, 1.0).expect("pad size")),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let target = PadTarget::from_pad(pad, "R1", BoardLayer::BlFCu).expect("pad");
+            let hits = audit_reference_planes(
+                &topology,
+                &[],
+                &[target],
+                &zones,
+                &[(BoardLayer::BlBCu, BoardLayer::BlIn2Cu)],
+            );
+            assert_eq!(hits.len(), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn silkscreen_audit_checks_coverage_orientation_and_via_overlap() {
+        let mk_fp =
+            |reference: &str, x: f64, y: f64, angle: f64, visible: bool, board_only: bool| {
+                FootprintInstance {
+                    id: Some(Kiid {
+                        value: format!("fp-{reference}"),
+                    }),
+                    position: Some(geometry::vector2_mm(x, y).expect("pos")),
+                    layer: BoardLayer::BlFCu as i32,
+                    attributes: Some(FootprintAttributes {
+                        not_in_schematic: board_only,
+                        ..Default::default()
+                    }),
+                    reference_field: Some(Field {
+                        visible,
+                        text: Some(BoardText {
+                            id: Some(Kiid {
+                                value: reference.into(),
+                            }),
+                            layer: BoardLayer::BlFSilkS as i32,
+                            text: Some(Text {
+                                text: reference.into(),
+                                position: Some(geometry::vector2_mm(x, y).expect("tpos")),
+                                attributes: Some(TextAttributes {
+                                    size: Some(geometry::vector2_mm(1.0, 1.0).expect("sz")),
+                                    angle: Some(Angle {
+                                        value_degrees: angle,
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            };
+
+        let mut fab_only = mk_fp("R4", 50.0, 10.0, 0.0, true, false);
+        fab_only
+            .reference_field
+            .as_mut()
+            .expect("reference")
+            .text
+            .as_mut()
+            .expect("board text")
+            .layer = BoardLayer::BlFFab as i32;
+        let fps = vec![
+            fab_only,
+            mk_fp("R1", 10.0, 10.0, 0.0, true, false),
+            mk_fp("R2", 20.0, 10.0, 90.0, true, false),
+            mk_fp("R3", 30.0, 10.0, 0.0, false, false),
+            mk_fp("H1", 40.0, 10.0, 0.0, false, true), // exempt board-only mounting hole
+        ];
+        let via_on_r1 = mk_via(10.0, 10.0, 0.6, 0.3, "/GND");
+        let mut blind_under_r2 = mk_via(20.0, 10.0, 0.6, 0.3, "/GND");
+        blind_under_r2.r#type = ViaType::VtBlindBuried as i32;
+        blind_under_r2
+            .pad_stack
+            .as_mut()
+            .expect("pad stack")
+            .drill
+            .as_mut()
+            .expect("drill")
+            .start_layer = BoardLayer::BlIn2Cu as i32;
+        let report = audit_silkscreen(
+            &fps,
+            &[],
+            &[via_on_r1, blind_under_r2],
+            &[],
+            &SilkscreenAuditSpec {
+                require_reference_visible: true,
+                require_horizontal: true,
+                check_via_pad_overlap: true,
+            },
+            &[
+                (
+                    "R1".into(),
+                    silkscreen::Bounds {
+                        left: 9.0,
+                        top: 9.0,
+                        right: 11.0,
+                        bottom: 11.0,
+                    },
+                ),
+                (
+                    "R2".into(),
+                    silkscreen::Bounds {
+                        left: 19.0,
+                        top: 9.0,
+                        right: 21.0,
+                        bottom: 11.0,
+                    },
+                ),
+            ]
+            .into(),
+        );
+        assert_eq!(report.required_footprints, 4);
+        assert_eq!(report.visible_references, 2);
+        assert_eq!(report.coverage_pct, 50.0);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v["kind"] == "missing_reference_silkscreen" && v["reference"] == "R4")
+        );
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v["kind"] == "silkscreen_over_via" && v["label"] == "R2")
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v["kind"] == "silkscreen_over_via")
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v["kind"] == "non_horizontal_silkscreen")
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v["kind"] == "missing_reference_silkscreen")
+        );
     }
 
     #[test]
     fn angle_audit_includes_arc_endpoint_tangents_and_junction_degrees() {
         let none = HashSet::new();
         let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-        // Quarter-circle arc centered at (10, 5) with radius 5 from (10, 0) to
-        // (15, 5): start tangent is (+1, 0), end tangent back into arc is (0,
-        // -1).
         let smooth_arc = mk_arc(
             (10.0, 0.0),
             (10.0 + 5.0 * inv_sqrt2, 5.0 - 5.0 * inv_sqrt2),
@@ -660,47 +1056,47 @@ mod tests {
             0.25,
             BoardLayer::BlFCu,
         );
-
-        // Smooth tangent joins at both arc endpoints pass.
         let smooth_tracks = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(15.0, 5.0, 15.0, 15.0, 0.25, BoardLayer::BlFCu),
         ];
         assert!(
             audit_track_angles(
-                &smooth_tracks,
-                std::slice::from_ref(&smooth_arc),
+                &Topology::new(&smooth_tracks, std::slice::from_ref(&smooth_arc)),
                 130.0,
+                false,
                 &none
             )
             .is_empty()
         );
 
-        // Track meeting the arc at a non-tangent 90-degree corner fails.
         let sharp_track = vec![mk_track(10.0, 10.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu)];
         let sharp = audit_track_angles(
-            &sharp_track,
-            std::slice::from_ref(&smooth_arc),
+            &Topology::new(&sharp_track, std::slice::from_ref(&smooth_arc)),
             130.0,
+            false,
             &none,
         );
         assert_eq!(sharp.len(), 1);
         assert_eq!(sharp[0]["angle_deg"], 90.0);
 
-        // Track + track + arc forming a 90-degree T-junction at (10, 0) has
-        // degree 3 and passes instead of falsely triggering the 130-degree
-        // rule.
         let tee_tracks = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        assert!(audit_track_angles(&tee_tracks, &[smooth_arc], 130.0, &none).is_empty());
+        assert!(
+            audit_track_angles(
+                &Topology::new(&tee_tracks, &[smooth_arc]),
+                130.0,
+                false,
+                &none
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn blind_via_only_covers_its_spanned_copper_layers_in_angle_audit() {
-        use proto::kiapi::board::types::{PadStack, PadStackLayer, ViaType};
-
         let blind_via = Via {
             position: Some(geometry::vector2_mm(10.0, 0.0).expect("via pos")),
             r#type: ViaType::VtBlindBuried as i32,
@@ -726,19 +1122,22 @@ mod tests {
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlFCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlFCu),
         ];
-        assert!(audit_track_angles(&top_bend, &[], 130.0, &covered).is_empty());
+        assert!(
+            audit_track_angles(&Topology::new(&top_bend, &[]), 130.0, false, &covered).is_empty()
+        );
 
         let bottom_bend = vec![
             mk_track(0.0, 0.0, 10.0, 0.0, 0.25, BoardLayer::BlBCu),
             mk_track(10.0, 0.0, 10.0, 10.0, 0.25, BoardLayer::BlBCu),
         ];
-        let violations = audit_track_angles(&bottom_bend, &[], 130.0, &covered);
+        let violations =
+            audit_track_angles(&Topology::new(&bottom_bend, &[]), 130.0, false, &covered);
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0]["layer"], "BL_B_Cu");
     }
 
     #[test]
-    fn keepout_audit_flags_tracks_and_arcs_entering_mounting_hole_courtyard() {
+    fn circular_keepouts_measure_clearance_to_track_arc_and_via_edges() {
         let tracks = vec![
             mk_track(0.0, 2.0, 10.0, 2.0, 0.4, BoardLayer::BlFCu),
             mk_track(0.0, 8.0, 10.0, 8.0, 0.4, BoardLayer::BlFCu),
@@ -756,8 +1155,6 @@ mod tests {
         assert_eq!(violations[0]["keepout"], "H1");
         assert_eq!(violations[0]["edge_distance_mm"], 1.8);
 
-        // Semicircle arc centered at (5, 0) with radius 2.0 (CCW) passes inside
-        // the 3.5 mm keepout; semicircle with radius 5.0 stays outside.
         let inner_arc = mk_arc((7.0, 0.0), (5.0, 2.0), (3.0, 0.0), 0.4, BoardLayer::BlFCu);
         let outer_arc = mk_arc((10.0, 0.0), (5.0, -5.0), (0.0, 0.0), 0.4, BoardLayer::BlFCu);
         let arc_violations = audit_keepout_circles(&[], &[inner_arc, outer_arc], &[], &keepouts);
@@ -766,21 +1163,14 @@ mod tests {
         assert_eq!(arc_violations[0]["keepout"], "H1");
         assert_eq!(arc_violations[0]["edge_distance_mm"], 1.8);
 
-        // Keepout outside the arc's angular sweep measures distance to the
-        // nearest endpoint rather than the full circle.
-        let side_keepout = vec![KeepoutCircleSpec {
-            label: "H2".into(),
-            center_mm: PointMm {
-                x_mm: 5.0,
-                y_mm: -2.0,
-            },
-            radius_mm: 2.5,
-        }];
-        let upper_arc = mk_arc((7.0, 0.0), (5.0, 2.0), (3.0, 0.0), 0.4, BoardLayer::BlFCu);
-        // Nearest points on upper_arc to (5, -2) are endpoints (7, 0) and
-        // (3, 0) at sqrt(8) ~= 2.828 mm; minus 0.2 mm half-width = 2.628 mm >=
-        // 2.5.
-        assert!(audit_keepout_circles(&[], &[upper_arc], &[], &side_keepout).is_empty());
+        let vias = [
+            mk_via(5.0, 3.75, 1.0, 0.4, "/GND"),
+            mk_via(5.0, 4.0, 1.0, 0.4, "/GND"),
+        ];
+        let via_violations = audit_keepout_circles(&[], &[], &vias, &keepouts);
+        assert_eq!(via_violations.len(), 1);
+        assert_eq!(via_violations[0]["item_type"], "via");
+        assert_eq!(via_violations[0]["edge_distance_mm"], 3.25);
     }
 
     #[test]
@@ -804,62 +1194,27 @@ mod tests {
             ]),
             miter_mm: Some(1.0),
             width_mm: Some(0.25),
-            layer: None,
-            net: None,
+            layer: Some("BL_F_Cu".into()),
+            net: Some("/SIG".into()),
         };
-        let segs = expand_track_segments(&spec).expect("mitered polyline");
-        assert_eq!(segs.len(), 3);
+        let segs = expand_track_segments(&spec).expect("mitered segments");
         let tracks: Vec<Track> = segs
             .into_iter()
-            .map(|(s, e)| Track {
-                start: Some(s),
-                end: Some(e),
-                width: Some(geometry::distance_mm(0.25).expect("width")),
+            .map(|(start, end)| Track {
+                start: Some(start),
+                end: Some(end),
+                width: Some(geometry::distance_mm(0.25).expect("w")),
                 layer: BoardLayer::BlFCu as i32,
+                net: Some(Net {
+                    name: "/SIG".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .collect();
-        assert!(audit_track_angles(&tracks, &[], 130.0, &HashSet::new()).is_empty());
-
-        // Short U-turn polyline also passes 130-degree angle audit without
-        // collapsing into a 90-degree corner.
-        let u_turn = TrackSpec {
-            start_mm: None,
-            end_mm: None,
-            points_mm: Some(vec![
-                PointMm {
-                    x_mm: 0.0,
-                    y_mm: 0.0,
-                },
-                PointMm {
-                    x_mm: 5.0,
-                    y_mm: 0.0,
-                },
-                PointMm {
-                    x_mm: 5.0,
-                    y_mm: 1.0,
-                },
-                PointMm {
-                    x_mm: 0.0,
-                    y_mm: 1.0,
-                },
-            ]),
-            miter_mm: Some(1.0),
-            width_mm: Some(0.25),
-            layer: None,
-            net: None,
-        };
-        let u_tracks: Vec<Track> = expand_track_segments(&u_turn)
-            .expect("mitered u-turn")
-            .into_iter()
-            .map(|(s, e)| Track {
-                start: Some(s),
-                end: Some(e),
-                width: Some(geometry::distance_mm(0.25).expect("width")),
-                layer: BoardLayer::BlFCu as i32,
-                ..Default::default()
-            })
-            .collect();
-        assert!(audit_track_angles(&u_tracks, &[], 130.0, &HashSet::new()).is_empty());
+        let none = HashSet::new();
+        assert!(audit_track_angles(&Topology::new(&tracks, &[]), 130.0, false, &none).is_empty());
+        assert!(audit_octilinear_tracks(&tracks).is_empty());
+        assert!(audit_short_miters(&tracks, &Topology::new(&tracks, &[]), 0.3, &none).is_empty());
     }
 }

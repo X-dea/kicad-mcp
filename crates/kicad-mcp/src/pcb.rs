@@ -37,6 +37,7 @@ mod export;
 mod footprints;
 mod routing;
 mod rules;
+mod segment;
 mod zones;
 
 pub(crate) use audit::GeometryAuditRequest;
@@ -46,7 +47,7 @@ use footprints::summarize_footprint;
 pub(crate) use footprints::{FlipDirection, FootprintMoveSpec, PlaceFootprintSpec};
 pub(crate) use routing::{DiffPairRequest, TrackSpec, ViaSpec};
 pub(crate) use rules::BoardDesignRulesUpdateRequest;
-pub(crate) use zones::{BoardOutlineRequest, ZoneRequest};
+pub(crate) use zones::{BoardOutlineRequest, KeepoutZoneRequest, ZoneRequest};
 
 /// Silkscreen, fab, or copper text item specification.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -393,25 +394,39 @@ fn summarize_zone(zone: &Zone) -> Value {
         .iter()
         .filter_map(|&raw| BoardLayer::try_from(raw).ok().map(|l| l.as_str_name()))
         .collect::<Vec<_>>();
-    let (net, clearance_mm, connection) = match zone.settings.as_ref() {
-        Some(Settings::CopperSettings(cs)) => (
-            cs.net.as_ref().map(|n| n.name.as_str()).unwrap_or_default(),
-            rounded_mm(cs.clearance.map_or(0, |d| d.value_nm)),
-            cs.connection
+    match zone.settings.as_ref() {
+        Some(Settings::RuleAreaSettings(rs)) => json!({
+            "id": kiid_str(zone.id.as_ref()),
+            "kind": "rule_area",
+            "name": zone.name,
+            "layers": layers,
+            "keepout_copper": rs.keepout_copper,
+            "keepout_vias": rs.keepout_vias,
+            "keepout_tracks": rs.keepout_tracks,
+            "keepout_pads": rs.keepout_pads,
+            "keepout_footprints": rs.keepout_footprints,
+        }),
+        Some(Settings::CopperSettings(cs)) => json!({
+            "id": kiid_str(zone.id.as_ref()),
+            "net": cs.net.as_ref().map(|n| n.name.as_str()).unwrap_or_default(),
+            "layers": layers,
+            "priority": zone.priority,
+            "clearance_mm": rounded_mm(cs.clearance.map_or(0, |d| d.value_nm)),
+            "connection": cs
+                .connection
                 .as_ref()
                 .map(|c| c.zone_connection().as_str_name())
                 .unwrap_or("ZCS_UNKNOWN"),
-        ),
-        _ => ("", 0.0, "ZCS_UNKNOWN"),
-    };
-    json!({
-        "id": kiid_str(zone.id.as_ref()),
-        "net": net,
-        "layers": layers,
-        "priority": zone.priority,
-        "clearance_mm": clearance_mm,
-        "connection": connection,
-    })
+        }),
+        None => json!({
+            "id": kiid_str(zone.id.as_ref()),
+            "net": "",
+            "layers": layers,
+            "priority": zone.priority,
+            "clearance_mm": 0.0,
+            "connection": "ZCS_UNKNOWN",
+        }),
+    }
 }
 
 fn summarize_board_outline(shape: &BoardGraphicShape) -> Value {
