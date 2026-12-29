@@ -10,19 +10,45 @@ use prost_types::Any;
 use proto::kiapi::{
     board::{
         commands::BoardFlipDirection,
-        types::{BoardLayer, Field, FootprintInstance, Pad},
+        types::{BoardLayer, Field, FootprintAttributes, FootprintInstance, Pad},
     },
     common::types::{DocumentType, KiCadObjectType, Kiid},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{pad_copper_layers, parse_board_layer, pcb_field_text, summarize_board_item};
 use crate::{
     PointMm, Session, kiid_str, rounded_mm,
     session::{items_json, parse_library_id},
 };
+
+/// Partial update to footprint schematic-parity and manufacturing attributes.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FootprintAttributesSpec {
+    /// Exclude footprint from schematic-parity checks (`board_only`).
+    not_in_schematic: Option<bool>,
+    /// Exclude footprint from pick-and-place position files.
+    exclude_from_position_files: Option<bool>,
+    /// Exclude footprint from the bill of materials (BOM).
+    exclude_from_bom: Option<bool>,
+    /// Mark footprint as do-not-populate (DNP).
+    do_not_populate: Option<bool>,
+    /// Exempt footprint from DRC courtyard requirement.
+    exempt_from_courtyard_requirement: Option<bool>,
+}
+
+impl FootprintAttributesSpec {
+    const fn is_empty(&self) -> bool {
+        self.not_in_schematic.is_none()
+            && self.exclude_from_position_files.is_none()
+            && self.exclude_from_bom.is_none()
+            && self.do_not_populate.is_none()
+            && self.exempt_from_courtyard_requirement.is_none()
+    }
+}
 
 /// Library footprint placement specification.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -37,13 +63,17 @@ pub(crate) struct PlaceFootprintSpec {
     y_mm: f64,
     /// Reference designator to assign (e.g. `"H1"`, `"TP1"`).
     reference: Option<String>,
+    /// Replacement `Value` field text (e.g. `"M3"`, `"10k"`).
+    value: Option<String>,
     /// Orientation in degrees (default `0`).
     angle_deg: Option<f64>,
     /// Target copper layer: `BL_F_Cu` or `BL_B_Cu` (default `BL_F_Cu`).
     layer: Option<String>,
+    /// Partial footprint attribute overrides (e.g. `not_in_schematic: true`).
+    attributes: Option<FootprintAttributesSpec>,
 }
 
-/// Move, rotation, or silkscreen field update for one PCB footprint.
+/// Move, rotation, attribute, or silkscreen field update for one PCB footprint.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FootprintMoveSpec {
@@ -62,6 +92,9 @@ pub(crate) struct FootprintMoveSpec {
     angle_deg: Option<f64>,
     /// Replacement `Value` field text.
     value: Option<String>,
+    /// Partial footprint attribute overrides (e.g. `not_in_schematic`,
+    /// `do_not_populate`).
+    attributes: Option<FootprintAttributesSpec>,
     /// Absolute board position for `Reference` silkscreen.
     ref_pos_mm: Option<PointMm>,
     /// Absolute board position for `Value` silkscreen.
@@ -160,6 +193,8 @@ impl Session {
                     layer: layer_enum,
                 },
                 trimmed_ref,
+                spec.value.as_deref(),
+                spec.attributes.as_ref().filter(|a| !a.is_empty()),
             ));
         }
 
@@ -171,29 +206,49 @@ impl Session {
         } else {
             None
         };
+        struct PendingPlacementUpdate<'a> {
+            idx: usize,
+            reference: Option<&'a str>,
+            value: Option<&'a str>,
+            attributes: Option<&'a FootprintAttributesSpec>,
+        }
+
         let mut placed: Vec<FootprintInstance> = Vec::with_capacity(prepared.len());
         let batch_result: Result<()> = (|| {
-            let mut pending_updates: Vec<(usize, &str)> = Vec::new();
-            for (opts, new_ref) in prepared {
+            let mut pending_updates: Vec<PendingPlacementUpdate<'_>> = Vec::new();
+            for (opts, new_ref, new_val, attrs) in prepared {
                 let fp = self.client()?.place_footprint_from_library(&board, opts)?;
-                if let Some(reference) = new_ref {
-                    pending_updates.push((placed.len(), reference));
+                if new_ref.is_some() || new_val.is_some() || attrs.is_some() {
+                    pending_updates.push(PendingPlacementUpdate {
+                        idx: placed.len(),
+                        reference: new_ref,
+                        value: new_val,
+                        attributes: attrs,
+                    });
                 }
                 placed.push(fp);
             }
 
             if !pending_updates.is_empty() {
                 let mut payloads = Vec::with_capacity(pending_updates.len());
-                for &(idx, new_ref) in &pending_updates {
-                    if let Some(fp) = placed.get_mut(idx) {
-                        set_pcb_field_text(&mut fp.reference_field, new_ref);
+                for update in &pending_updates {
+                    if let Some(fp) = placed.get_mut(update.idx) {
+                        if let Some(reference) = update.reference {
+                            set_pcb_field_text(&mut fp.reference_field, reference);
+                        }
+                        if let Some(val) = update.value {
+                            set_pcb_field_text(&mut fp.value_field, val);
+                        }
+                        if let Some(attr_spec) = update.attributes {
+                            apply_footprint_attributes(&mut fp.attributes, attr_spec);
+                        }
                         payloads.push(Any::from_msg(fp)?);
                     }
                 }
                 let updated = self.client()?.update_items(&board, payloads)?;
-                for ((idx, _), raw) in pending_updates.iter().zip(updated.iter()) {
+                for (update, raw) in pending_updates.iter().zip(updated.iter()) {
                     let decoded: FootprintInstance = raw.to_msg()?;
-                    if let Some(slot) = placed.get_mut(*idx) {
+                    if let Some(slot) = placed.get_mut(update.idx) {
                         *slot = decoded;
                     }
                 }
@@ -291,6 +346,9 @@ impl Session {
             if let Some(val) = spec.value.as_deref() {
                 set_pcb_field_text(&mut fp.value_field, val);
             }
+            if let Some(attr_spec) = spec.attributes.as_ref().filter(|a| !a.is_empty()) {
+                apply_footprint_attributes(&mut fp.attributes, attr_spec);
+            }
             apply_pcb_field_layout(&mut fp.reference_field, spec.ref_pos_mm, spec.ref_visible)?;
             apply_pcb_field_layout(&mut fp.value_field, spec.val_pos_mm, spec.val_visible)?;
             payloads.push(Any::from_msg(&fp)?);
@@ -387,6 +445,11 @@ pub(super) fn summarize_footprint(
         "y_mm": rounded_mm(pos.y_nm),
         "orientation_deg": fp.orientation.map_or(0.0, |a| a.value_degrees),
     });
+    if let Some(attrs) = summarize_footprint_attributes(fp.attributes.as_ref())
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("attributes".into(), Value::Object(attrs));
+    }
     if include_pads {
         let mut pads = Vec::new();
         visit_footprint_pads(fp, enabled_copper, |pad| pads.push(json!(pad)))?;
@@ -395,6 +458,50 @@ pub(super) fn summarize_footprint(
         }
     }
     Ok(obj)
+}
+
+fn apply_footprint_attributes(
+    slot: &mut Option<FootprintAttributes>,
+    spec: &FootprintAttributesSpec,
+) {
+    let attrs = slot.get_or_insert_with(Default::default);
+    if let Some(v) = spec.not_in_schematic {
+        attrs.not_in_schematic = v;
+    }
+    if let Some(v) = spec.exclude_from_position_files {
+        attrs.exclude_from_position_files = v;
+    }
+    if let Some(v) = spec.exclude_from_bom {
+        attrs.exclude_from_bill_of_materials = v;
+    }
+    if let Some(v) = spec.do_not_populate {
+        attrs.do_not_populate = v;
+    }
+    if let Some(v) = spec.exempt_from_courtyard_requirement {
+        attrs.exempt_from_courtyard_requirement = v;
+    }
+}
+
+fn summarize_footprint_attributes(
+    attrs: Option<&FootprintAttributes>,
+) -> Option<Map<String, Value>> {
+    let a = attrs?;
+    let mut map = Map::new();
+    for (key, active) in [
+        ("not_in_schematic", a.not_in_schematic),
+        ("exclude_from_position_files", a.exclude_from_position_files),
+        ("exclude_from_bom", a.exclude_from_bill_of_materials),
+        ("do_not_populate", a.do_not_populate),
+        (
+            "exempt_from_courtyard_requirement",
+            a.exempt_from_courtyard_requirement,
+        ),
+    ] {
+        if active {
+            map.insert(key.into(), Value::Bool(true));
+        }
+    }
+    (!map.is_empty()).then_some(map)
 }
 
 #[derive(Serialize)]
@@ -542,13 +649,57 @@ mod tests {
             x_mm: 10.0,
             y_mm: 10.0,
             reference: Some(reference.into()),
+            value: None,
             angle_deg: None,
             layer: None,
+            attributes: None,
         };
         let err = session
             .pcb_place_footprints("1", &[mk("H1"), mk(" H1 ")], true, false)
             .expect_err("duplicate footprint reference must fail closed");
         assert!(err.to_string().contains("duplicate footprint reference"));
+    }
+
+    #[test]
+    fn footprint_attributes_apply_selectively_and_surface_in_summary() {
+        let mut fp = FootprintInstance {
+            id: Some(Kiid {
+                value: "uuid-h1".into(),
+            }),
+            attributes: Some(FootprintAttributes {
+                exclude_from_bill_of_materials: true,
+                exclude_from_position_files: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        set_pcb_field_text(&mut fp.reference_field, "H1");
+        set_pcb_field_text(&mut fp.value_field, "M3");
+
+        let spec: FootprintAttributesSpec =
+            serde_json::from_value(json!({ "not_in_schematic": true }))
+                .expect("deserialize attributes");
+        apply_footprint_attributes(&mut fp.attributes, &spec);
+
+        let attrs = fp.attributes.as_ref().expect("attributes set");
+        assert!(attrs.not_in_schematic);
+        assert!(attrs.exclude_from_bill_of_materials);
+        assert!(attrs.exclude_from_position_files);
+        assert!(!attrs.do_not_populate);
+
+        let summary = summarize_footprint(&fp, false, None).expect("summarize footprint");
+        assert_eq!(
+            summary["attributes"],
+            json!({
+                "not_in_schematic": true,
+                "exclude_from_position_files": true,
+                "exclude_from_bom": true,
+            })
+        );
+
+        let plain = FootprintInstance::default();
+        let plain_summary = summarize_footprint(&plain, false, None).expect("summarize plain");
+        assert!(plain_summary.get("attributes").is_none());
     }
 
     #[test]

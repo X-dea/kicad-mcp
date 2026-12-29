@@ -700,7 +700,7 @@ mod tests {
             ..Default::default()
         })
         .expect("create session");
-        let doc = proto::kiapi::common::types::DocumentSpecifier {
+        let doc = DocumentSpecifier {
             r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
             ..Default::default()
         };
@@ -772,7 +772,7 @@ mod tests {
             ..Default::default()
         })
         .expect("create session");
-        let doc = proto::kiapi::common::types::DocumentSpecifier {
+        let doc = DocumentSpecifier {
             r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
             ..Default::default()
         };

@@ -942,7 +942,7 @@ fn async_tasks_reject_invalid_max_wait_before_sending_start_command() {
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            client.run_drc(&board, kicad_ipc_client::DrcTaskOptions::default(), invalid),
+            client.run_drc(&board, DrcTaskOptions::default(), invalid),
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(

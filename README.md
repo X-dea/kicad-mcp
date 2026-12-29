@@ -151,12 +151,12 @@ defaults, and annotations on a running server.
 | ----------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------- |
 | `pcb_summary`           | Read   | Summarize copper/enabled layers, board outline bounds, footprints, nets, and track/via/zone counts.                         |
 | `pcb_pads`              | Read   | Read footprint pad numbers, net names, copper layers, and board coordinates in mm.                                          |
-| `pcb_design_rules`      | Read   | Read board DRC constraints, enabled layers, stackup summary, and project netclasses.                                        |
-| `pcb_set_design_rules`  | Write  | Update board DRC minimum constraints and/or project netclasses via read-modify-write.                                       |
+| `pcb_design_rules`      | Read   | Read board DRC constraints, enabled layers, stackup summary, project netclasses, and netclass assignments/patterns.         |
+| `pcb_set_design_rules`  | Write  | Update DRC minimum constraints, project netclasses, and [netclass assignments](#netclass-assignments).                    |
 | `pcb_set_layers`        | Write  | Configure copper layer count (`2..=32`) and optionally replace enabled non-copper layers.                                   |
-| `pcb_update_from_sch`   | Write  | Forward-annotate the PCB directly from an open schematic in the same project.                                               |
-| `pcb_place_footprints`  | Write  | Batch-place library footprints onto `BL_F_Cu` or `BL_B_Cu` atomically.                                                      |
-| `pcb_move_footprints`   | Write  | Batch-move, rotate (transforming child pads/shapes/fields), or adjust Reference/Value silkscreen.                           |
+| `pcb_update_from_sch`   | Write  | Forward-annotate the PCB directly from an open schematic in the same project (preserves extra footprints by default).       |
+| `pcb_place_footprints`  | Write  | Batch-place library footprints onto `BL_F_Cu` or `BL_B_Cu` atomically with optional reference, value, and attributes.       |
+| `pcb_move_footprints`   | Write  | Batch-move, rotate (transforming child pads/shapes/fields), adjust Reference/Value silkscreen, or update attributes.        |
 | `pcb_flip_items`        | Write  | Flip board items (such as footprints) to the opposite side via KiCad `FlipItems`.                                           |
 | `pcb_add_tracks`        | Write  | Route copper track segments or mitered polylines atomically.                                                                |
 | `pcb_add_diff_pair`     | Write  | Route an edge-coupled differential pair (optional 45° `miter_mm`), optional pad fan-in/fan-out, and length/skew stats.      |
@@ -168,6 +168,34 @@ defaults, and annotations on a running server.
 | `pcb_drc`               | Read   | Run live in-memory PCB DRC via KiCad IPC (with resolved endpoints on unconnected items and `unconnected_only`/`net` filter). |
 | `pcb_audit_geometry`    | Read   | Run native DFM geometry audit for acute/right-angle track bends and circular mounting-hole keepouts.                        |
 | `pcb_export`            | Write  | Export SVG, 2D PNG, 3D top/bottom PNG renders, Gerbers, Excellon drill, pick-and-place CSV, or 3D STEP.                     |
+
+#### Netclass assignments
+
+By default, `pcb_set_design_rules` stores each per-net update as a persistent
+KiCad pattern. Supply one class and the full net name. The server escapes special
+characters such as `+` and anchors the match to the entire name.
+
+```json
+{
+  "handle": "1",
+  "net_classes": [{ "name": "Power", "clearance_mm": 0.25 }],
+  "net_class_assignments": [{ "net": "/+5V", "netclasses": ["Power"] }]
+}
+```
+
+Both design-rule tools return these rules in `net_class_patterns` alongside
+native patterns such as `/PWR_*`. Use `save_document` to persist project changes.
+An exact board or project name takes precedence over the shorthand `GND` for
+`/GND`. An explicit `/GND` always targets that path, even before the net exists.
+
+For multiple classes, set `"mode": "direct"` on the entry. KiCad can replace
+these `net_class_assignments` with schematic label assignments when opening the
+schematic, synchronizing (including previews), running ERC or running DRC with
+schematic parity enabled. Use schematic labels for lasting multi-class assignments.
+
+Send `"netclasses": []` to remove the entry in the selected mode. The other
+mode is unchanged. To delete a native pattern, pass its exact pattern text and
+`"netclass": ""` in `net_class_patterns`.
 
 ### Raw IPC Escape Hatch (`--allow-writes --allow-raw`)
 

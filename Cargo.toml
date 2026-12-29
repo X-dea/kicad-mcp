@@ -49,10 +49,13 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 windows-spawn = "0.1"
 
 [workspace.lints.rust]
+missing_docs = "warn"
 non_ascii_idents = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
-unsafe_code = "deny"
+unsafe_code = "forbid"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
@@ -60,18 +63,14 @@ missing_crate_level_docs = "warn"
 private_intra_doc_links = "warn"
 
 [workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
-arithmetic_side_effects = "warn"
 dbg_macro = "warn"
 expect_used = "warn"
-indexing_slicing = "warn"
 mod_module_files = "warn"
 panic = "warn"
 return_self_not_must_use = "warn"
 string_slice = "warn"
 todo = "warn"
 unimplemented = "warn"
-unreachable = "warn"
 unwrap_used = "warn"

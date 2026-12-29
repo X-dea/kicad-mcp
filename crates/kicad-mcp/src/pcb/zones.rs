@@ -1,9 +1,9 @@
 //! Copper pour zones and board outlines on `BL_Edge_Cuts`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use kicad_ipc_client::geometry;
+use kicad_ipc_client::{DrcTaskOptions, geometry};
 use kicad_ipc_proto as proto;
 use prost_types::Any;
 use proto::kiapi::{
@@ -16,8 +16,8 @@ use proto::kiapi::{
         },
     },
     common::types::{
-        DocumentType, GraphicAttributes, GraphicRectangleAttributes, GraphicShape, PolyLine,
-        PolyLineNode, PolySet, PolygonWithHoles, StrokeAttributes, Vector2,
+        DocumentSpecifier, DocumentType, GraphicAttributes, GraphicRectangleAttributes,
+        GraphicShape, PolyLine, PolyLineNode, PolySet, PolygonWithHoles, StrokeAttributes, Vector2,
         graphic_shape::Geometry, poly_line_node,
     },
 };
@@ -236,24 +236,21 @@ impl Session {
             .client()?
             .create_items(&board, vec![Any::from_msg(&zone)?], None)?;
         let refill = req.refill.unwrap_or(true);
-        if refill {
-            let wait = self.long_op_timeout(Duration::from_secs(30));
-            if let Err(err) = self.client()?.refill_zones(&board, Vec::new(), wait) {
-                let ids: Vec<String> = created
-                    .iter()
-                    .filter_map(|item| proto::decode_any_uuid(item).ok().flatten())
-                    .collect();
-                let created_desc = if ids.is_empty() {
-                    "zone was created".to_owned()
-                } else {
-                    format!("zone(s) [{}] created", ids.join(", "))
-                };
-                return Err(err).with_context(|| {
-                    format!(
-                        "{created_desc}, but refilling zones failed; call pcb_refill_zones instead of pcb_add_zone to avoid duplicate zones"
-                    )
-                });
-            }
+        if refill && let Err(err) = self.refill_board_zones(&board) {
+            let ids: Vec<String> = created
+                .iter()
+                .filter_map(|item| proto::decode_any_uuid(item).ok().flatten())
+                .collect();
+            let created_desc = if ids.is_empty() {
+                "zone was created".to_owned()
+            } else {
+                format!("zone(s) [{}] created", ids.join(", "))
+            };
+            return Err(err).with_context(|| {
+                format!(
+                    "{created_desc}, but refilling zones failed; call pcb_refill_zones instead of pcb_add_zone to avoid duplicate zones"
+                )
+            });
         }
         let zones_json = if req.verbose {
             items_json(&created)?
@@ -272,9 +269,38 @@ impl Session {
     pub(crate) fn pcb_refill_zones(&mut self, handle: &str) -> Result<Value> {
         self.write_gate()?;
         let board = self.require_document(handle, DocumentType::DoctypePcb)?;
-        let wait = self.long_op_timeout(Duration::from_secs(30));
-        self.client()?.refill_zones(&board, Vec::new(), wait)?;
+        self.refill_board_zones(&board)?;
         Ok(json!({ "refilled": true, "handle": handle }))
+    }
+
+    /// Compiles KiCad's live DRC rule engine and refills all zones on `board`.
+    ///
+    /// KiCad 11 headless `StartRefillZonesTask` reads `DRC_ENGINE` without
+    /// recompiling it after board load or `SetBoardDesignRules`, which leaves
+    /// `copper_edge_clearance` and `hole_clearance` at zero or stale values
+    /// until `StartDrcTask` runs.
+    fn refill_board_zones(&mut self, board: &DocumentSpecifier) -> Result<()> {
+        let wait = self.long_op_timeout(Duration::from_secs(30));
+        let deadline = Instant::now() + wait;
+        let client = self.client()?;
+        client
+            .run_drc(
+                board,
+                DrcTaskOptions {
+                    report_all_track_errors: false,
+                    test_schematic_parity: false,
+                    require_zones_filled: false,
+                },
+                wait,
+            )
+            .context("priming KiCad DRC rule engine before zone refill")?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "zone refill timed out after priming KiCad DRC rule engine"
+        );
+        client.refill_zones(board, Vec::new(), remaining)?;
+        Ok(())
     }
 
     /// Adds a rectangular (optionally rounded-corner) or polygonal board

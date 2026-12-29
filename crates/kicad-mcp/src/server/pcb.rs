@@ -131,7 +131,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Read PCB DRC constraints, enabled layers, stackup summary, and project netclasses in mm.",
+        description = "Read PCB DRC constraints, layers, stackup and project netclasses. Persistent per-net rules appear in net_class_patterns. KiCad can rebuild direct net_class_assignments from the schematic.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_design_rules(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
@@ -139,7 +139,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Update PCB DRC minimum constraints and/or project netclasses via read-modify-write. Requires --allow-writes.",
+        description = "Update PCB DRC minimum constraints, netclasses and patterns. Per-net assignments default to persistent full-name patterns. Explicit direct mode supports multiple classes but schematic checks can replace them. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -169,7 +169,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Forward-annotate the PCB directly from an open schematic in the same project (no `.net` file required; deletes extra footprints by default). Requires --allow-writes.",
+        description = "Forward-annotate the PCB directly from an open schematic in the same project (no `.net` file required; preserves extra board footprints unless `delete_extra_footprints: true`). Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -184,7 +184,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place one or more library footprints onto BL_F_Cu or BL_B_Cu atomically (rolls back on error). Returns summaries with transformed pads. Requires --allow-writes.",
+        description = "Batch-place one or more library footprints onto BL_F_Cu or BL_B_Cu atomically (rolls back on error), with optional reference, value, and attributes (e.g. `not_in_schematic`). Returns summaries with transformed pads. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -202,7 +202,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch move, rotate (transforming child pads/shapes/fields), or adjust Reference/Value silkscreen position and visibility. Requires --allow-writes.",
+        description = "Batch move, rotate (transforming child pads/shapes/fields), update attributes (e.g. `not_in_schematic`, `do_not_populate`), or adjust Reference/Value silkscreen position and visibility. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

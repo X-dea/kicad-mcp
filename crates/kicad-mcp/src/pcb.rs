@@ -94,8 +94,8 @@ pub(crate) struct BoardSyncRequest {
     /// Component matching mode: `uuid` or `reference` (default `uuid`).
     #[serde(default)]
     match_mode: SyncMatchMode,
-    /// Remove board footprints absent from the schematic (default `true`).
-    #[serde(default = "default_true")]
+    /// Remove board footprints absent from the schematic (default `false`).
+    #[serde(default)]
     delete_extra_footprints: bool,
     /// Update existing footprints from libraries (default `true`).
     #[serde(default = "default_true")]
@@ -876,5 +876,18 @@ mod tests {
                 "height_mm": 30.0,
             })
         );
+    }
+
+    #[test]
+    fn board_sync_request_preserves_extra_footprints_by_default() {
+        let req: BoardSyncRequest = serde_json::from_value(json!({
+            "handle": "pcb1",
+            "schematic_handle": "sch1",
+        }))
+        .expect("deserialize BoardSyncRequest");
+        assert!(!req.delete_extra_footprints);
+        assert!(req.update_footprints);
+        assert!(req.update_fields);
+        assert!(!req.dry_run);
     }
 }

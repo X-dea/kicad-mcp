@@ -29,10 +29,11 @@ use proto::kiapi::{
     common::{
         commands::{
             AnnotationMatchMode, ForwardAnnotationResponse, ForwardAnnotationSettings,
-            GetNetClasses, NetClassesResponse, PlaceFromLibraryResponse, SetNetClasses,
+            GetNetClassAssignments, GetNetClasses, NetClassAssignmentsResponse, NetClassesResponse,
+            PlaceFromLibraryResponse, SetNetClassAssignments, SetNetClasses,
             UpdateBoardFromSchematic,
         },
-        project::NetClass,
+        project::{NetClass, NetClassAssignment, NetClassPatternAssignment},
         tasks::StartTaskResponse,
         types::{
             Angle, AntialiasingMode, Box2, DocumentSpecifier, Kiid, LibraryIdentifier,
@@ -233,6 +234,40 @@ impl Client {
             net_classes,
             merge_mode: merge_mode as i32,
             project: project.cloned(),
+        })
+    }
+
+    /// Reads the current direct and pattern-based netclass assignments.
+    /// KiCad can rebuild direct entries from schematic labels during schematic
+    /// load, synchronization, ERC or DRC with schematic parity enabled.
+    pub fn net_class_assignments(
+        &mut self,
+        project: Option<&ProjectSpecifier>,
+    ) -> Result<NetClassAssignmentsResponse> {
+        self.request(&GetNetClassAssignments {
+            project: project.cloned(),
+        })
+    }
+
+    /// Writes native KiCad netclass assignments. Direct entries are subject to
+    /// schematic recalculation as described in [`Self::net_class_assignments`].
+    /// Use project patterns for persistent rules.
+    ///
+    /// `MMM_MERGE` updates the supplied keys only. An empty class list removes
+    /// a direct entry and an empty class name removes a pattern. `MMM_REPLACE`
+    /// also erases all omitted direct entries and patterns.
+    pub fn set_net_class_assignments(
+        &mut self,
+        project: Option<&ProjectSpecifier>,
+        assignments: Vec<NetClassAssignment>,
+        pattern_assignments: Vec<NetClassPatternAssignment>,
+        merge_mode: MapMergeMode,
+    ) -> Result<()> {
+        self.request(&SetNetClassAssignments {
+            project: project.cloned(),
+            merge_mode: merge_mode as i32,
+            assignments,
+            pattern_assignments,
         })
     }
 

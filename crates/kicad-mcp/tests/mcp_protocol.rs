@@ -438,6 +438,42 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
             .contains("ref_angle_deg"),
         "pcb_move_footprints must not expose KiCad-11-ignored ref_angle_deg"
     );
+    assert!(
+        by_name["pcb_place_footprints"]["inputSchema"]
+            .to_string()
+            .contains("not_in_schematic")
+            && by_name["pcb_place_footprints"]["inputSchema"]
+                .to_string()
+                .contains("\"value\""),
+        "pcb_place_footprints should expose value and footprint attributes"
+    );
+    assert!(
+        by_name["pcb_move_footprints"]["inputSchema"]
+            .to_string()
+            .contains("not_in_schematic"),
+        "pcb_move_footprints should expose footprint attributes"
+    );
+    assert!(
+        by_name["pcb_set_design_rules"]["inputSchema"]["properties"]
+            .get("net_class_assignments")
+            .is_some()
+            && by_name["pcb_set_design_rules"]["inputSchema"]["properties"]
+                .get("net_class_patterns")
+                .is_some(),
+        "pcb_set_design_rules should expose net_class_assignments and net_class_patterns"
+    );
+    let definitions = &by_name["pcb_set_design_rules"]["inputSchema"]["$defs"];
+    let assignment = &definitions["NetClassAssignmentSpec"];
+    assert_eq!(assignment["properties"]["mode"]["default"], "persistent");
+    assert_eq!(assignment["additionalProperties"], false);
+    assert!(
+        definitions["AssignmentMode"]["oneOf"]
+            .as_array()
+            .expect("assignment mode choices")
+            .iter()
+            .any(|mode| mode["const"] == "direct"),
+        "per-net assignments must support explicit direct mode"
+    );
 
     client.close().await;
 

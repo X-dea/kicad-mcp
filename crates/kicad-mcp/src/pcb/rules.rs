@@ -19,8 +19,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::assignments::{
+    AssignmentMode, NetClassAssignmentSpec, NetClassPatternSpec, build_assignment_updates,
+};
 use super::{is_copper_layer, parse_board_layer};
 use crate::{Session, rounded_mm};
+
+mod assignments;
 
 /// Partial netclass update (merged by name).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -44,7 +49,8 @@ struct NetClassRuleSpec {
     via_drill_mm: Option<f64>,
 }
 
-/// Partial update for board minimum DRC constraints and project netclasses.
+/// Partial update for board minimum DRC constraints, project netclasses, and
+/// netclass assignments.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BoardDesignRulesUpdateRequest {
@@ -84,17 +90,25 @@ pub(crate) struct BoardDesignRulesUpdateRequest {
     min_resolved_spokes: Option<i32>,
     /// Netclass updates merged by name.
     net_classes: Option<Vec<NetClassRuleSpec>>,
+    /// Per-net updates use persistent full-name patterns by default. Choose
+    /// `mode: "direct"` for schematic-managed assignments.
+    net_class_assignments: Option<Vec<NetClassAssignmentSpec>>,
+    /// Native KiCad netclass patterns merged by pattern text.
+    net_class_patterns: Option<Vec<NetClassPatternSpec>>,
 }
 
 impl Session {
     /// Reads board DRC minimum constraints, enabled layers, stackup summary,
-    /// and project netclasses in millimetres.
+    /// project netclasses, and netclass assignments in millimetres.
     pub(crate) fn pcb_design_rules(&mut self, handle: &str) -> Result<Value> {
         let board = self.require_document(handle, DocumentType::DoctypePcb)?;
         let rules_resp = self.client()?.board_design_rules(&board)?;
         let layers_resp = self.client()?.board_enabled_layers(&board)?;
         let stackup = self.client()?.board_stackup(&board)?;
         let net_classes = self.client()?.net_classes(board.project.as_ref())?;
+        let assignments_resp = self
+            .client()?
+            .net_class_assignments(board.project.as_ref())?;
 
         let constraints = rules_resp
             .rules
@@ -108,7 +122,7 @@ impl Session {
             .filter_map(|&raw| BoardLayer::try_from(raw).ok().map(|l| l.as_str_name()))
             .collect::<Vec<_>>();
 
-        Ok(json!({
+        let mut snapshot = json!({
             "handle": handle,
             "custom_rules_status": rules_resp.custom_rules_status().as_str_name(),
             "constraints": constraints,
@@ -116,11 +130,31 @@ impl Session {
             "enabled_layers": enabled_layers,
             "stackup": stackup.as_ref().map(summarize_stackup).unwrap_or(Value::Null),
             "net_classes": net_classes.iter().map(summarize_net_class).collect::<Vec<_>>(),
-        }))
+            "net_class_assignments": assignments_resp
+                .assignments
+                .iter()
+                .map(|a| json!({ "net": a.net, "netclasses": a.netclasses, "mode": AssignmentMode::Direct }))
+                .collect::<Vec<_>>(),
+            "net_class_patterns": assignments_resp
+                .pattern_assignments
+                .iter()
+                .map(|p| json!({ "pattern": p.pattern, "netclass": p.netclass }))
+                .collect::<Vec<_>>(),
+        });
+        if !assignments_resp.assignments.is_empty()
+            && let Some(fields) = snapshot.as_object_mut()
+        {
+            fields.insert(
+                "net_class_assignments_warning".into(),
+                json!("KiCad can rebuild direct assignments from the schematic on load, sync, ERC and parity DRC. Use persistent per-net patterns for project rules."),
+            );
+        }
+        Ok(snapshot)
     }
 
-    /// Updates board minimum DRC constraints and/or project netclasses via
-    /// read-modify-write, returning the refreshed design-rules snapshot.
+    /// Updates board minimum DRC constraints, project netclasses, and/or
+    /// netclass assignments via read-modify-write, returning the refreshed
+    /// design-rules snapshot.
     pub(crate) fn pcb_set_design_rules(
         &mut self,
         req: BoardDesignRulesUpdateRequest,
@@ -131,14 +165,17 @@ impl Session {
         let has_constraint_updates =
             apply_constraint_updates(&mut MinimumConstraints::default(), &req)?;
         let has_netclass_updates = req.net_classes.as_ref().is_some_and(|v| !v.is_empty());
+        let by_net = req.net_class_assignments.as_deref().unwrap_or_default();
+        let patterns = req.net_class_patterns.as_deref().unwrap_or_default();
+        let has_assignment_updates = !by_net.is_empty() || !patterns.is_empty();
         ensure!(
-            has_constraint_updates || has_netclass_updates,
-            "provide at least one constraint field or net_classes entry to update"
+            has_constraint_updates || has_netclass_updates || has_assignment_updates,
+            "provide at least one constraint field, net_classes, net_class_assignments, or net_class_patterns entry to update"
         );
 
-        // Read and validate both constraint and netclass updates in memory
-        // before mutating KiCad so invalid netclass inputs never leave partial
-        // constraint writes applied to the board.
+        // Read and validate all constraint, netclass, and assignment updates in
+        // memory before mutating KiCad so invalid inputs never leave partial
+        // writes applied to the board or project.
         let rules_to_write = if has_constraint_updates {
             let current = self.client()?.board_design_rules(&board)?;
             let mut rules: BoardDesignRules = current.rules.unwrap_or_default();
@@ -149,21 +186,47 @@ impl Session {
             None
         };
 
+        let existing_net_classes = if has_netclass_updates || has_assignment_updates {
+            self.client()?.net_classes(board.project.as_ref())?
+        } else {
+            Vec::new()
+        };
+
         let net_classes_to_write = if let Some(updates) = req.net_classes.as_deref()
             && !updates.is_empty()
         {
-            let existing = self.client()?.net_classes(board.project.as_ref())?;
-            Some(merge_net_class_updates(&existing, updates)?)
+            Some(merge_net_class_updates(&existing_net_classes, updates)?)
         } else {
             None
         };
 
-        let rules_written = if let Some(rules) = rules_to_write {
-            self.client()?.set_board_design_rules(&board, rules)?;
-            true
+        let assignments_to_write = if has_assignment_updates {
+            let known = existing_net_classes
+                .iter()
+                .chain(net_classes_to_write.iter().flatten())
+                .map(|nc| nc.name.as_str())
+                .collect();
+            let (nets, current) = if by_net.is_empty() {
+                Default::default()
+            } else {
+                let client = self.client()?;
+                (
+                    client.board_nets(&board, &[])?,
+                    client.net_class_assignments(board.project.as_ref())?,
+                )
+            };
+            Some(build_assignment_updates(
+                by_net, patterns, &nets, &current, &known,
+            )?)
         } else {
-            false
+            None
         };
+
+        let mut completed_steps: Vec<&'static str> = Vec::new();
+        if let Some(rules) = rules_to_write {
+            self.client()?.set_board_design_rules(&board, rules)?;
+            completed_steps.push("set_board_design_rules");
+        }
         if let Some(merged) = net_classes_to_write {
             let result = self.client()?.set_net_classes(
                 board.project.as_ref(),
@@ -171,10 +234,33 @@ impl Session {
                 MapMergeMode::MmmMerge,
             );
             if let Err(err) = result {
-                if rules_written {
-                    return Err(err).context(
-                        "board design rules were already updated, but set_net_classes failed; inspect pcb_design_rules before retrying",
-                    );
+                if !completed_steps.is_empty() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "{} already succeeded, but set_net_classes failed; inspect pcb_design_rules before retrying",
+                            completed_steps.join(" and ")
+                        )
+                    });
+                }
+                return Err(err.into());
+            }
+            completed_steps.push("set_net_classes");
+        }
+        if let Some(updates) = assignments_to_write {
+            let result = self.client()?.set_net_class_assignments(
+                board.project.as_ref(),
+                updates.direct,
+                updates.patterns,
+                MapMergeMode::MmmMerge,
+            );
+            if let Err(err) = result {
+                if !completed_steps.is_empty() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "{} already succeeded, but set_net_class_assignments failed; inspect pcb_design_rules before retrying",
+                            completed_steps.join(" and ")
+                        )
+                    });
                 }
                 return Err(err.into());
             }

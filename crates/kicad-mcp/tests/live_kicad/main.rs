@@ -22,6 +22,7 @@ mod board_layout;
 mod divider;
 mod embedded_zone;
 mod mirrored_pins;
+mod pcb_rules_and_zones;
 
 use std::{
     env, panic,
