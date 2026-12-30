@@ -46,6 +46,56 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
     );
 
     // 2. Ranked library_search + exact library nickname filter.
+    let exact = client
+        .call_ok(
+            "library_search",
+            json!({
+                "queries": ["Device:R", "Connector_Generic:Conn_01x03", "Device:R*"],
+                "exact": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        exact["found"],
+        json!(["Device:R", "Connector_Generic:Conn_01x03"])
+    );
+    assert_eq!(exact["missing"], json!(["Device:R*"]));
+    let lib_names = client
+        .call_ok(
+            "library_search",
+            json!({ "kind": "symbol", "query": "Device", "libraries_only": true }),
+        )
+        .await;
+    assert!(
+        lib_names["libraries"]["Device"]
+            .as_u64()
+            .is_some_and(|count| count > 10),
+        "libraries_only should report Device count in libraries map: {lib_names}"
+    );
+    let page1 = client
+        .call_ok(
+            "library_search",
+            json!({ "kind": "symbol", "library": "Device", "limit": 3 }),
+        )
+        .await;
+    let page2 = client
+        .call_ok(
+            "library_search",
+            json!({ "kind": "symbol", "library": "Device", "offset": 3, "limit": 3 }),
+        )
+        .await;
+    assert_eq!(page2["offset"], 3);
+    assert_eq!(page1["total_matches"], page2["total_matches"]);
+    for page in [&page1, &page2] {
+        let items = page["items"].as_array().expect("library listing");
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .all(|id| id.as_str().expect("library ID").starts_with("Device:"))
+        );
+    }
+    assert_ne!(page1["items"][0], page2["items"][0]);
     let led_search = client
         .call_ok(
             "library_search",
@@ -54,8 +104,7 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
         .await;
     let led_matches = led_search["items"].as_array().expect("led items");
     assert_eq!(
-        led_matches[0]["library_id"],
-        json!("Device:LED"),
+        led_matches[0], "Device:LED",
         "exact symbol match Device:LED should rank first: {led_search}"
     );
     let scoped = client
@@ -65,11 +114,11 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
         )
         .await;
     let scoped_matches = scoped["items"].as_array().expect("scoped items");
-    assert_eq!(scoped_matches[0]["library_id"], json!("Device:R"));
+    assert_eq!(scoped_matches[0], "Device:R");
     assert!(
         scoped_matches
             .iter()
-            .all(|m| m["library_nickname"] == "Device"),
+            .all(|id| id.as_str().expect("library ID").starts_with("Device:")),
         "library filter should restrict results to Device: {scoped}"
     );
     // Scoped search for "D" inside "Device" must only match entry names
@@ -85,12 +134,14 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
             .as_array()
             .expect("scoped_d items")
             .iter()
-            .all(|m| m["entry_name"]
+            .all(|id| id
                 .as_str()
-                .expect("entry_name")
+                .expect("library ID")
+                .strip_prefix("Device:")
+                .expect("entry in Device")
                 .to_lowercase()
                 .contains('d')),
-        "scoped library search should filter on entry_name, not library nickname: {scoped_d}"
+        "scoped search should match D in each entry name: {scoped_d}"
     );
 
     // 3. Create schematic (auto-inferring kind from `.kicad_sch`) and verify
@@ -164,7 +215,7 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
                 "handle": sch_handle,
                 "symbols": [
                     {
-                        "library_id": "Device:R",
+                        "library_id": scoped_matches[0],
                         "x_mm": 88.9,
                         "y_mm": 63.5,
                         "reference": "R1",
@@ -175,7 +226,7 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
                         "val_visible": false,
                     },
                     {
-                        "library_id": "Device:LED",
+                        "library_id": led_matches[0],
                         "x_mm": 114.3,
                         "y_mm": 63.5,
                         "reference": "D1",

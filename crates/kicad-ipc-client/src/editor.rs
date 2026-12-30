@@ -177,10 +177,10 @@ impl Client {
     /// Updates one or more existing items on `document` matched by their UUID
     /// in a single batch IPC request.
     ///
-    /// Returns the updated item payloads returned by KiCad. KiCad reports
-    /// status per item rather than rolling back the entire batch: if any item
-    /// status is not `ISC_OK`, this returns the first [`Error::ItemStatus`]
-    /// error and callers must inspect document state before retrying.
+    /// Returns one updated payload per request. A single refusal returns
+    /// [`Error::ItemStatus`]. For mixed results or a reply count mismatch,
+    /// [`Error::UpdateBatch`] preserves every available status. Successful
+    /// edits can persist even on failure. Recheck all items before retrying.
     pub fn update_items(
         &mut self,
         document: &DocumentSpecifier,
@@ -189,22 +189,12 @@ impl Client {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let expected = items.len();
         let reply: UpdateItemsResponse = self.request(&UpdateItems {
             header: Some(item_header(document)),
             items,
         })?;
-        ensure_item_status("UpdateItems", reply.status())?;
-
-        let mut updated = Vec::with_capacity(reply.updated_items.len());
-        for (idx, result) in reply.updated_items.into_iter().enumerate() {
-            updated.push(extract_item_result(
-                "UpdateItems",
-                idx,
-                result.status,
-                result.item,
-            )?);
-        }
-        Ok(updated)
+        updated_items(expected, reply)
     }
 
     /// Deletes items identified by `item_ids` from `document` in a single
@@ -243,6 +233,36 @@ impl Client {
         }
         Ok(())
     }
+}
+
+fn updated_items(expected: usize, reply: UpdateItemsResponse) -> Result<Vec<Any>> {
+    let status = reply.status();
+    if reply.updated_items.is_empty() {
+        ensure_item_status("UpdateItems", status)?;
+    }
+    let results = reply.updated_items;
+    if status != ItemRequestStatus::IrsOk
+        || results.len() != expected
+        || (expected > 1
+            && results.iter().any(|entry| {
+                entry.item.is_none()
+                    || entry
+                        .status
+                        .as_ref()
+                        .is_none_or(|s| s.code() != ItemStatusCode::IscOk)
+            }))
+    {
+        return Err(Error::UpdateBatch {
+            status,
+            expected,
+            results,
+        });
+    }
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(idx, result)| extract_item_result("UpdateItems", idx, result.status, result.item))
+        .collect()
 }
 
 /// IPC replies associate geometry with the returned IDs, not request order.
@@ -307,6 +327,40 @@ pub(crate) fn extract_item_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_batch_preserves_later_successes_and_rejects_missing_replies() {
+        use proto::kiapi::common::commands::ItemUpdateResult;
+        let mut reply = UpdateItemsResponse {
+            status: ItemRequestStatus::IrsOk.into(),
+            updated_items: vec![ItemUpdateResult {
+                status: Some(ItemStatus {
+                    code: ItemStatusCode::IscOk.into(),
+                    ..Default::default()
+                }),
+                item: Some(Any::default()),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            updated_items(2, reply.clone()),
+            Err(Error::UpdateBatch { expected: 2, .. })
+        ));
+        reply.updated_items.insert(
+            0,
+            ItemUpdateResult {
+                status: Some(ItemStatus {
+                    code: ItemStatusCode::IscInvalidType.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let Err(Error::UpdateBatch { results, .. }) = updated_items(2, reply.clone()) else {
+            panic!("partial update must retain the full reply")
+        };
+        assert_eq!(results, reply.updated_items);
+    }
 
     #[test]
     fn geometry_follows_returned_ids_and_rejects_partial_or_mismatched_replies() {

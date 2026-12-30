@@ -204,6 +204,42 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
         .call_ok("sch_summary", json!({ "handle": sch_handle }))
         .await;
     assert_eq!(sch_summary["symbol_count"], json!(2));
+    let nets = client
+        .call_ok("sch_netlist", json!({ "handle": sch_handle }))
+        .await;
+    let vout = nets
+        .as_array()
+        .expect("nets")
+        .iter()
+        .find(|n| n["name"] == "/VOUT")
+        .expect("divider output");
+    let sheet = &vout["sheets"][0];
+    assert_eq!(sheet["path"], "/");
+    assert_eq!(sheet["pins"], json!(["R1.2", "R2.1"]));
+    assert!(sheet.get("items").is_none());
+
+    let verbose_nets = client
+        .call_ok(
+            "sch_netlist",
+            json!({ "handle": sch_handle, "verbose": true }),
+        )
+        .await;
+    let verbose_vout = verbose_nets
+        .as_array()
+        .expect("verbose nets")
+        .iter()
+        .find(|n| n["name"] == "/VOUT")
+        .expect("verbose divider output");
+    let verbose_sheet = &verbose_vout["sheets"][0];
+    assert_eq!(verbose_sheet["pins"], json!(["R1.2", "R2.1"]));
+    assert!(
+        verbose_sheet["items"]
+            .as_array()
+            .expect("net item UUIDs")
+            .len()
+            >= 2
+    );
+    assert!(verbose_sheet["path"]["path"].is_array());
 
     let _ = client
         .call_ok("save_document", json!({ "handle": sch_handle }))
@@ -238,6 +274,16 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
         )
         .await;
     let pcb_handle = pcb["handle"].as_str().expect("pcb handle").to_owned();
+    let empty = client
+        .call_ok(
+            "pcb_audit_geometry",
+            json!({
+                "handle":pcb_handle, "require_routing": true
+            }),
+        )
+        .await;
+    assert_eq!(empty["has_routing"], false);
+    assert_eq!(empty["passed"], false);
 
     let listed = client.call_ok("list_documents", json!({})).await;
     assert_eq!(listed.as_array().expect("doc list").len(), 2);
@@ -424,9 +470,11 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
     let audit = client
         .call_ok(
             "pcb_audit_geometry",
-            json!({ "handle": pcb_handle, "min_angle_deg": 130.0 }),
+            json!({ "handle": pcb_handle, "min_angle_deg": 130.0, "require_routing": true }),
         )
         .await;
+    assert_eq!(audit["has_routing"], true);
+    assert_eq!(audit["checked_tracks"], 2);
     assert_eq!(
         audit["passed"],
         json!(true),
@@ -439,6 +487,7 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
             json!({ "handle": pcb_handle, "schematic_parity": true }),
         )
         .await;
+    assert_eq!(drc["libraries_loaded"], true);
     assert_eq!(drc["violation_count"], json!(0), "DRC violations: {drc}");
     assert_eq!(drc["unconnected_count"], json!(0), "DRC unconnected: {drc}");
     assert_eq!(drc["parity_count"], json!(0), "DRC parity: {drc}");

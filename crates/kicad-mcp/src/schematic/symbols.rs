@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(super) use self::pins::visit_active_pins;
 use self::pins::visit_transformed_pins;
 use crate::{
     PointMm, Session, kiid_str, rounded_mm, schematic::sch_field_text, session::items_json,

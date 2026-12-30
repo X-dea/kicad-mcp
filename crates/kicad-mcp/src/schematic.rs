@@ -1,7 +1,10 @@
 //! High-level schematic inspection, batched editing, pin remapping, ERC,
 //! back-annotation, and export operations on [`crate::Session`].
 
-use std::time::Duration;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use kicad_ipc_proto as proto;
@@ -10,13 +13,14 @@ use proto::kiapi::{
     common::{
         commands::{BackAnnotationReferenceMode, BackAnnotationSettings},
         types::{
-            DocumentSpecifier, DocumentType, KiCadObjectType, SheetPath,
+            DocumentSpecifier, DocumentType, KiCadObjectType, Kiid, SheetPath,
             document_specifier::Identifier,
         },
     },
     schematic::types::{
         GlobalLabel, HierarchicalLabel, Junction, LocalLabel, NoConnectMarker, SchematicField,
-        SchematicLine, SchematicLineType, SchematicSymbolInstance, SheetInstance,
+        SchematicLine, SchematicLineType, SchematicNet, SchematicNetSheetContents,
+        SchematicSymbolInstance, SheetInstance,
     },
 };
 use schemars::JsonSchema;
@@ -209,15 +213,60 @@ impl Session {
         Ok(out)
     }
 
-    /// Reads KiCad's computed electrical schematic nets.
-    pub(crate) fn sch_netlist(&mut self, handle: &str) -> Result<Value> {
+    /// Lists distinct `reference.pin` names per net and sheet instance.
+    /// Compact output uses the same paths as `sch_summary` and fails if a
+    /// child path cannot be resolved. Verbose output preserves the original
+    /// protobuf `SheetPath` and all connected item UUIDs alongside the pins.
+    pub(crate) fn sch_netlist(&mut self, handle: &str, verbose: bool) -> Result<Value> {
         let doc = self.require_document(handle, DocumentType::DoctypeSchematic)?;
         let nets = self.client()?.schematic_netlist(&doc, &[])?;
-        let encoded = nets
-            .iter()
-            .map(proto::encode_typed_json)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut by_sheet: HashMap<&[Kiid], HashMap<String, String>> = HashMap::new();
+        let mut needs_hierarchy = false;
+        for net in &nets {
+            for sheet in &net.sheets {
+                let path = sheet.path.as_ref().context("net sheet has no path")?;
+                needs_hierarchy |= path.path.len() > 1 && path.path_human_readable.is_empty();
+                if let Entry::Vacant(entry) = by_sheet.entry(path.path.as_slice()) {
+                    entry.insert(self.sheet_pin_names(&doc, path)?);
+                }
+            }
+        }
+        let mut sheet_paths = HashMap::new();
+        if !verbose && needs_hierarchy {
+            collect_sheet_paths(self.client()?.schematic_hierarchy(&doc)?, &mut sheet_paths);
+        }
+        let mut encoded = Vec::with_capacity(nets.len());
+        for net in &nets {
+            encoded.push(format_netlist_entry(net, &by_sheet, &sheet_paths, verbose)?);
+        }
         Ok(Value::Array(encoded))
+    }
+
+    fn sheet_pin_names(
+        &mut self,
+        doc: &DocumentSpecifier,
+        path: &SheetPath,
+    ) -> Result<HashMap<String, String>> {
+        let sheet = DocumentSpecifier {
+            identifier: Some(Identifier::SheetPath(path.clone())),
+            ..doc.clone()
+        };
+        let mut pins = HashMap::new();
+        for item in self
+            .client()?
+            .get_items(&sheet, &[KiCadObjectType::KotSchSymbol])?
+        {
+            let sym: SchematicSymbolInstance = item.to_msg()?;
+            let reference = sch_field_text(sym.reference_field.as_ref());
+            symbols::visit_active_pins(&sym, sym.definition.as_ref(), |pin| {
+                if let Some(id) = pin.id
+                    && !id.value.is_empty()
+                {
+                    pins.insert(id.value, format!("{reference}.{}", pin.number));
+                }
+            })?;
+        }
+        Ok(pins)
     }
 
     /// Updates the schematic directly from an open PCB in the same project via
@@ -270,6 +319,82 @@ impl Session {
         }
         Ok(out)
     }
+}
+
+// Repeated subsheets can share a leaf UUID under different parent instances.
+fn collect_sheet_paths(sheets: Vec<SheetInstance>, out: &mut HashMap<Vec<Kiid>, String>) {
+    for sheet in sheets {
+        if let Some(path) = sheet.path
+            && !path.path_human_readable.is_empty()
+        {
+            out.insert(path.path, path.path_human_readable);
+        }
+        collect_sheet_paths(sheet.children, out);
+    }
+}
+
+fn format_netlist_entry(
+    net: &SchematicNet,
+    by_sheet: &HashMap<&[Kiid], HashMap<String, String>>,
+    sheet_paths: &HashMap<Vec<Kiid>, String>,
+    verbose: bool,
+) -> Result<Value> {
+    if verbose {
+        let mut row = proto::encode_typed_json(net)?;
+        if let Some(sheets) = row.get_mut("sheets").and_then(Value::as_array_mut) {
+            for (sheet, output) in net.sheets.iter().zip(sheets) {
+                let names = resolved_sheet_pins(sheet, by_sheet)?;
+                output
+                    .as_object_mut()
+                    .context("invalid net sheet")?
+                    .insert("pins".into(), json!(names));
+            }
+        }
+        return Ok(row);
+    }
+
+    let mut sheets = Vec::with_capacity(net.sheets.len());
+    for sheet in &net.sheets {
+        let path = sheet.path.as_ref().context("net sheet has no path")?;
+        let path_hr = match path.path_human_readable.as_str() {
+            "" if path.path.len() == 1 => "/",
+            "" => sheet_paths.get(&path.path).with_context(|| {
+                format!(
+                    "cannot resolve sheet path for net `{}`. Enable `verbose` to inspect sheet UUIDs",
+                    net.name
+                )
+            })?,
+            name => name,
+        };
+        let names = resolved_sheet_pins(sheet, by_sheet)?;
+        sheets.push(json!({
+            "path": path_hr,
+            "pins": names,
+        }));
+    }
+    Ok(json!({
+        "name": net.name,
+        "sheets": sheets,
+    }))
+}
+
+fn resolved_sheet_pins<'a>(
+    sheet: &SchematicNetSheetContents,
+    by_sheet: &'a HashMap<&[Kiid], HashMap<String, String>>,
+) -> Result<Vec<&'a str>> {
+    let path = sheet.path.as_ref().context("net sheet has no path")?;
+    let pins = by_sheet
+        .get(path.path.as_slice())
+        .context("missing cached sheet pin map")?;
+    let mut names = sheet
+        .items
+        .iter()
+        .filter_map(|id| pins.get(&id.value).map(String::as_str))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    // Each unit can contribute a different item UUID for the same physical pin.
+    names.dedup();
+    Ok(names)
 }
 
 fn sch_field_text(field: Option<&SchematicField>) -> String {
@@ -333,9 +458,140 @@ fn find_sheet_path(sheets: &[SheetInstance], needle: &str) -> Option<SheetPath> 
 
 #[cfg(test)]
 mod tests {
-    use proto::kiapi::common::types::Kiid;
-
     use super::*;
+
+    #[test]
+    fn format_netlist_entry_defaults_to_compact_paths_and_pins_with_verbose_opt_in() {
+        let sheet_key = ["root", "power"].map(kiid);
+        let net = SchematicNet {
+            name: "/VOUT".into(),
+            sheets: vec![SchematicNetSheetContents {
+                path: Some(SheetPath {
+                    path: sheet_key.to_vec(),
+                    path_human_readable: "/Power/".into(),
+                }),
+                items: ["wire-1", "pin-r2-1", "pin-r1-2"].map(kiid).into(),
+            }],
+        };
+        let mut sheet_pins = HashMap::new();
+        sheet_pins.insert("pin-r1-2".into(), "R1.2".into());
+        sheet_pins.insert("pin-r2-1".into(), "R2.1".into());
+        let mut by_sheet = HashMap::new();
+        by_sheet.insert(sheet_key.as_slice(), sheet_pins);
+        let paths = HashMap::new();
+
+        let compact =
+            format_netlist_entry(&net, &by_sheet, &paths, false).expect("compact netlist");
+        assert_eq!(compact["name"], "/VOUT");
+        assert_eq!(compact["sheets"][0]["path"], "/Power/");
+        assert_eq!(compact["sheets"][0]["pins"], json!(["R1.2", "R2.1"]));
+        assert!(compact["sheets"][0].get("items").is_none());
+
+        let verbose = format_netlist_entry(&net, &by_sheet, &paths, true).expect("verbose netlist");
+        assert_eq!(verbose["name"], "/VOUT");
+        assert_eq!(verbose["sheets"][0]["pins"], json!(["R1.2", "R2.1"]));
+        assert_eq!(
+            verbose["sheets"][0]["items"]
+                .as_array()
+                .expect("raw item UUIDs")
+                .len(),
+            3
+        );
+        assert!(verbose["sheets"][0]["path"]["path"].is_array());
+    }
+
+    #[test]
+    fn compact_netlist_resolves_repeated_subsheets_by_the_full_uuid_path() {
+        let a = ["root", "A", "shared"].map(kiid);
+        let b = ["root", "B", "shared"].map(kiid);
+        let branch = |ids: &[Kiid], name: &str| SheetInstance {
+            path: Some(SheetPath {
+                path: ids[..2].to_vec(),
+                path_human_readable: format!("/{name}/"),
+            }),
+            children: vec![SheetInstance {
+                path: Some(SheetPath {
+                    path: ids.to_vec(),
+                    path_human_readable: format!("/{name}/Power/"),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut paths = HashMap::new();
+        collect_sheet_paths(vec![branch(&a, "A"), branch(&b, "B")], &mut paths);
+        let net = SchematicNet {
+            name: "GND".into(),
+            sheets: vec![net_sheet(&a, &["pin"]), net_sheet(&b, &["pin"])],
+        };
+        let pins = HashMap::from([
+            (a.as_slice(), HashMap::from([("pin".into(), "U1.8".into())])),
+            (b.as_slice(), HashMap::from([("pin".into(), "U2.8".into())])),
+        ]);
+        let compact = format_netlist_entry(&net, &pins, &paths, false).expect("compact netlist");
+        assert_eq!(
+            compact["sheets"],
+            json!([
+                {"path": "/A/Power/", "pins": ["U1.8"]},
+                {"path": "/B/Power/", "pins": ["U2.8"]}
+            ])
+        );
+    }
+
+    #[test]
+    fn compact_netlist_never_labels_an_unresolved_child_as_root() {
+        let ids = ["root", "child"].map(kiid);
+        let net = SchematicNet {
+            name: "GND".into(),
+            sheets: vec![net_sheet(&ids, &[])],
+        };
+        let pins = HashMap::from([(ids.as_slice(), HashMap::new())]);
+        let paths = HashMap::new();
+        assert!(format_netlist_entry(&net, &pins, &paths, false).is_err());
+        let verbose = format_netlist_entry(&net, &pins, &paths, true).expect("raw sheet path");
+        assert_eq!(verbose["sheets"][0]["path"]["path"][1]["value"], "child");
+    }
+
+    #[test]
+    fn shared_pins_appear_once_per_sheet_without_losing_verbose_item_ids() {
+        let root = [kiid("root")];
+        let net = SchematicNet {
+            name: "+12V".into(),
+            sheets: vec![net_sheet(&root, &["unit-a", "unit-b"])],
+        };
+        let pins = HashMap::from([
+            ("unit-a".into(), "U201.8".into()),
+            ("unit-b".into(), "U201.8".into()),
+        ]);
+        let by_sheet = HashMap::from([(root.as_slice(), pins)]);
+        let paths = HashMap::new();
+        let compact =
+            format_netlist_entry(&net, &by_sheet, &paths, false).expect("compact netlist");
+        assert_eq!(compact["sheets"][0]["path"], "/");
+        assert_eq!(compact["sheets"][0]["pins"], json!(["U201.8"]));
+        let verbose = format_netlist_entry(&net, &by_sheet, &paths, true).expect("verbose netlist");
+        assert_eq!(verbose["sheets"][0]["pins"], json!(["U201.8"]));
+        assert_eq!(
+            verbose["sheets"][0]["items"],
+            json!([{"value": "unit-a"}, {"value": "unit-b"}])
+        );
+    }
+
+    fn kiid(value: &str) -> Kiid {
+        Kiid {
+            value: value.into(),
+        }
+    }
+
+    fn net_sheet(path: &[Kiid], items: &[&str]) -> SchematicNetSheetContents {
+        SchematicNetSheetContents {
+            path: Some(SheetPath {
+                path: path.to_vec(),
+                ..Default::default()
+            }),
+            items: items.iter().copied().map(kiid).collect(),
+        }
+    }
 
     #[test]
     fn find_sheet_path_normalizes_trailing_slashes_and_matches_leaf_uuid() {

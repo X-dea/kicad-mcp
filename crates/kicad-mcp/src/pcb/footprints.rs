@@ -444,6 +444,8 @@ pub(super) fn summarize_footprint(
         "x_mm": rounded_mm(pos.x_nm),
         "y_mm": rounded_mm(pos.y_nm),
         "orientation_deg": fp.orientation.map_or(0.0, |a| a.value_degrees),
+        "ref_angle_deg": field_angle(fp.reference_field.as_ref()),
+        "val_angle_deg": field_angle(fp.value_field.as_ref()),
     });
     if let Some(attrs) = summarize_footprint_attributes(fp.attributes.as_ref())
         && let Some(map) = obj.as_object_mut()
@@ -558,6 +560,20 @@ fn set_pcb_field_text(slot: &mut Option<Field>, value: &str) {
     let bt = field.text.get_or_insert_with(Default::default);
     let text = bt.text.get_or_insert_with(Default::default);
     text.text = value.to_owned();
+}
+
+fn field_angle(field: Option<&Field>) -> Option<f64> {
+    Some(
+        field?
+            .text
+            .as_ref()?
+            .text
+            .as_ref()?
+            .attributes
+            .as_ref()?
+            .angle?
+            .value_degrees,
+    )
 }
 
 fn apply_pcb_field_layout(

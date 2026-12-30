@@ -5,7 +5,7 @@ use std::io;
 use kicad_ipc_proto as proto;
 use proto::kiapi::common::{
     ApiStatusCode,
-    commands::{ItemDeletionStatus, ItemStatusCode},
+    commands::{ItemDeletionStatus, ItemStatusCode, ItemUpdateResult},
     tasks::TaskState,
     types::{ItemRequestStatus, library_command_status},
 };
@@ -97,6 +97,20 @@ pub enum Error {
         code: ItemStatusCode,
         /// Diagnostic detail reported by KiCad.
         message: String,
+    },
+
+    /// A batch update returned incomplete or unsuccessful per-item results.
+    /// KiCad can apply other entries. Inspect all affected items before
+    /// retrying.
+    #[error("UpdateItems returned an incomplete or failed batch ({expected} requested, {} reported). Inspect all affected items before retrying", results.len())]
+    UpdateBatch {
+        /// Request status. Even `IRS_OK` can accompany per-item failures.
+        status: ItemRequestStatus,
+        /// Number of items sent to KiCad.
+        expected: usize,
+        /// All returned statuses and payloads in reply order. Missing results
+        /// leave the corresponding write outcomes unknown.
+        results: Vec<ItemUpdateResult>,
     },
 
     /// Deleting a specific item returned a non-OK [`ItemDeletionStatus`].

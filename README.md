@@ -122,10 +122,10 @@ defaults, and annotations on a running server.
 | `revert_document` | Write        | Revert a document to its last saved state on disk, discarding unsaved edits.                                                           |
 | `close_document`  | Read / Write | Close an open document and release its handle (requires `--allow-writes` when attached to a GUI).                                      |
 | `get_items`       | Read         | Read schematic or PCB items as protobuf JSON, filtered by object `types` or exact `ids`.                                               |
-| `update_items`    | Write        | Update existing items by UUID (strips unchanged symbol definitions; transforms footprint children on move/rotate).                     |
+| `update_items`    | Write        | Update items by UUID. Edit PCB fields through their parent footprint. Recheck every target after a failed batch.                        |
 | `delete_items`    | Write        | Delete explicitly listed item UUIDs after verifying all exist.                                                                         |
 | `load_libraries`  | Read         | Load all configured KiCad libraries in headless mode and wait for completion.                                                          |
-| `library_search`  | Read         | Search or list symbol, footprint, or design-block libraries (single query, batch `queries`, or library listing).                       |
+| `library_search`  | Read         | Search or list symbols, footprints, or design blocks. Supports `exact: true` (`found`/`missing`), `libraries_only: true` (`{nickname: count}`), and `offset`/`limit` pagination. |
 
 ### Schematic Capture
 
@@ -134,7 +134,7 @@ defaults, and annotations on a running server.
 | `sch_summary`           | Read   | Summarize sheet hierarchy, placed symbols, wire/label/marker counts, and net names.                   |
 | `sch_select_sheet`      | Read   | Create a session handle scoped to a specific hierarchical sheet.                                      |
 | `sch_pins`              | Read   | Read placed symbol pins with exact transformed sheet coordinates, electrical types, and orientations. |
-| `sch_netlist`           | Read   | Read KiCad's computed schematic nets and connected item UUIDs.                                        |
+| `sch_netlist`           | Read   | Read computed nets with sheet paths and `sheets[].pins` in `reference.pin` form (`verbose: true` for raw UUIDs). |
 | `sch_place_symbols`     | Write  | Batch-place library symbols atomically with optional fields, rotation, and mirroring.                 |
 | `sch_move_symbols`      | Write  | Batch-move, rotate, mirror, or update fields and Reference/Value placement on symbols.                |
 | `sch_remap_symbol_pins` | Write  | Remap pin numbers, names, and electrical types on a placed symbol instance.                           |
@@ -150,7 +150,7 @@ defaults, and annotations on a running server.
 
 | Tool                    | Access | Description                                                                                                                  |
 | ----------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| `pcb_summary`           | Read   | Summarize copper/enabled layers, board outline bounds, footprints, nets, and track/via/zone counts.                          |
+| `pcb_summary`           | Read   | Summarize layers, stroke-inclusive outline bounds, footprints, nets, and track/via/zone counts.                              |
 | `pcb_pads`              | Read   | Read footprint pad numbers, net names, copper layers, and board coordinates in mm.                                           |
 | `pcb_design_rules`      | Read   | Read board DRC constraints, enabled layers, stackup summary, project netclasses, and netclass assignments/patterns.          |
 | `pcb_set_design_rules`  | Write  | Update DRC minimum constraints, project netclasses, and netclass assignments/patterns.                                       |
@@ -167,8 +167,8 @@ defaults, and annotations on a running server.
 | `pcb_refill_zones`      | Write  | Refill all copper pour zones on the board and wait for completion.                                                           |
 | `pcb_add_board_outline` | Write  | Add a rectangular (optional rounded corners) or polygonal outline on `BL_Edge_Cuts`.                                         |
 | `pcb_add_texts`         | Write  | Add silkscreen, fabrication, or copper text labels atomically.                                                               |
-| `pcb_drc`               | Read   | Run KiCad DRC including board and footprint rule areas. Use `unconnected_only` and `net` to inspect unconnected items.       |
-| `pcb_audit_geometry`    | Read   | Audit routing, circular keepouts, mounting hole clearances, reference planes and silkscreen.                                 |
+| `pcb_drc`               | Read   | Run KiCad DRC and report session library load state. Use `unconnected_only` and `net` to inspect unconnected items.           |
+| `pcb_audit_geometry`    | Read   | Audit routing, keepouts, mounting holes, planes, and silkscreen. Set `require_routing: true` to require a track or arc.      |
 | `pcb_export`            | Write  | Export SVG, 2D PNG, 3D top/bottom PNG renders, Gerbers, Excellon drill, pick-and-place CSV, or 3D STEP.                      |
 
 ### Raw IPC Escape Hatch (`--allow-writes --allow-raw`)

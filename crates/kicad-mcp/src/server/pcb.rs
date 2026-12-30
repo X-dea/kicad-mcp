@@ -115,7 +115,7 @@ struct AddBoardTextsParams {
 #[tool_router(router = pcb_tools, vis = "pub(super)")]
 impl KicadMcpServer {
     #[tool(
-        description = "Read PCB summary: copper/enabled layers, `board_bounds_mm`, footprints, net names/count, and track/via/zone counts.",
+        description = "Read PCB layers, stroke-inclusive board_bounds_mm, footprints, nets and track/via/zone counts. Use the Edge.Cuts centerline for finished dimensions.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_summary(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
@@ -203,7 +203,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch move, rotate (transforming child pads/shapes/fields), update attributes (e.g. `not_in_schematic`, `do_not_populate`), or adjust Reference/Value silkscreen position and visibility. Requires --allow-writes.",
+        description = "Move or rotate footprints with children, edit attributes, and adjust Reference/Value position and visibility. Returns live field angles. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -346,7 +346,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Run KiCad DRC on the live PCB, including board and footprint rule areas. Resolves endpoints on unconnected items. Pass `unconnected_only: true` (and optional `net`) for focused ratsnest checks while routing.",
+        description = "Run live PCB DRC including rule areas. For headless library warnings with libraries_loaded=false, load_libraries and recheck. Use unconnected_only: true and optional net for focused ratsnest checks.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_drc(&self, Parameters(p): Parameters<PcbDrcRequest>) -> CallToolResult {
@@ -354,7 +354,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Check routing geometry, circular keepouts, mounting hole clearances, forbidden trace layers, reference-plane continuity and optional silkscreen coverage, orientation and overlaps. Use pcb_drc for board and footprint rule areas.",
+        description = "Audit routing, keepouts, holes, layers, planes and optional silkscreen. Inspect has_routing (any track or arc) and silkscreen_checks. Use pcb_drc for connectivity and rule areas.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_audit_geometry(

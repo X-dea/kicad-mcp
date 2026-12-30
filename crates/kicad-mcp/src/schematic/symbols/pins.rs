@@ -270,13 +270,38 @@ pub(super) fn visit_transformed_pins(
     def: Option<&SchematicSymbol>,
     mut visit: impl FnMut(SheetPin),
 ) -> Result<()> {
+    let origin = sym.position.unwrap_or_default();
+    let transform = sym.transform.unwrap_or_default();
+    visit_active_pins(sym, def, |pin| {
+        let (x_mm, y_mm) = geometry::transform_schematic_pin(
+            &origin,
+            &transform,
+            &pin.position.unwrap_or_default(),
+        );
+        let sheet_orient =
+            geometry::transform_schematic_pin_orientation(pin.orientation(), &transform);
+        visit(SheetPin {
+            electrical_type: pin.electrical_type().as_str_name(),
+            orientation: sheet_orient.as_str_name(),
+            pin: pin.number,
+            name: pin.name,
+            visible: pin.visible,
+            x_mm,
+            y_mm,
+        });
+    })
+}
+
+pub(in crate::schematic) fn visit_active_pins(
+    sym: &SchematicSymbolInstance,
+    def: Option<&SchematicSymbol>,
+    mut visit: impl FnMut(SchematicPin),
+) -> Result<()> {
     let Some(definition) = def else {
         return Ok(());
     };
     let sym_unit = sym.unit.map_or(1, |u| u.unit);
     let sym_body_style = sym.body_style.map_or(1, |b| b.style);
-    let origin = sym.position.unwrap_or_default();
-    let transform = sym.transform.unwrap_or_default();
     for child in &definition.items {
         if let Some(child_unit) = child.unit
             && child_unit.unit != 0
@@ -298,23 +323,7 @@ pub(super) fn visit_transformed_pins(
         {
             continue;
         }
-        let pin: SchematicPin = any.to_msg()?;
-        let (x_mm, y_mm) = geometry::transform_schematic_pin(
-            &origin,
-            &transform,
-            &pin.position.unwrap_or_default(),
-        );
-        let sheet_orient =
-            geometry::transform_schematic_pin_orientation(pin.orientation(), &transform);
-        visit(SheetPin {
-            electrical_type: pin.electrical_type().as_str_name(),
-            orientation: sheet_orient.as_str_name(),
-            pin: pin.number,
-            name: pin.name,
-            visible: pin.visible,
-            x_mm,
-            y_mm,
-        });
+        visit(any.to_msg()?);
     }
     Ok(())
 }

@@ -33,7 +33,7 @@ pub(crate) use items::{ItemUpdate, items_json};
 pub(crate) use jobs::{
     ExportOutputs, ExportTargetKind, ensure_job_succeeded, validate_export_target,
 };
-pub(crate) use library::{LibraryKind, parse_library_id};
+pub(crate) use library::{LibrarySearchRequest, parse_library_id};
 
 /// KiCad document kind for `open_document`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -78,6 +78,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Reports whether headless libraries are loaded in this session, or
+    /// `None` in attach mode where the GUI manages libraries independently.
+    pub(crate) fn libraries_loaded(&self) -> Option<bool> {
+        self.config.headless.then_some(self.libraries_loaded)
+    }
+
     /// Constructs a new session from validated [`Config`].
     pub fn new(config: Config) -> Result<Self> {
         ensure!(
@@ -198,7 +204,7 @@ impl Session {
             "writes_enabled": self.config.allow_writes,
             "raw_enabled": self.config.allow_raw,
             "open_handles": open_handles,
-            "libraries_loaded": self.libraries_loaded,
+            "libraries_loaded": self.libraries_loaded(),
         }))
     }
 
@@ -849,6 +855,23 @@ mod tests {
             .recover_headless_after_error(Err(connect_err().into()))
             .expect_err("attach connect error");
         assert!(attach.document("1").is_ok());
+    }
+
+    #[test]
+    fn libraries_loaded_reports_none_in_attach_mode_and_state_in_headless_mode() {
+        let mut attach = Session::new(Config::default()).expect("attach session");
+        assert_eq!(attach.libraries_loaded(), None);
+        attach.libraries_loaded = true;
+        assert_eq!(attach.libraries_loaded(), None);
+
+        let mut headless = Session::new(Config {
+            headless: true,
+            ..Default::default()
+        })
+        .expect("headless session");
+        assert_eq!(headless.libraries_loaded(), Some(false));
+        headless.libraries_loaded = true;
+        assert_eq!(headless.libraries_loaded(), Some(true));
     }
 
     #[test]

@@ -13,11 +13,11 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     Session,
-    session::{DocumentKind, ItemUpdate, LibraryKind},
+    session::{DocumentKind, ItemUpdate, LibrarySearchRequest},
 };
 
 mod pcb;
@@ -84,25 +84,6 @@ struct LoadLibrariesParams {
     /// Include full per-library status array (default `false`).
     #[serde(default)]
     verbose: bool,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct LibrarySearchParams {
-    /// Library kind: `symbol`, `footprint`, or `design_block` (default
-    /// `symbol`).
-    #[serde(default)]
-    kind: LibraryKind,
-    /// Single substring or glob (`*`, `?`). Omit with `queries` to list library
-    /// items.
-    query: Option<String>,
-    /// Batch search terms (cannot be combined with `query`).
-    queries: Option<Vec<String>>,
-    /// Exact library nickname filter (e.g. `"Device"`, `"Resistor_SMD"`).
-    library: Option<String>,
-    /// Max results per query (`1..=2000`, default `100`).
-    #[serde(default = "default_search_limit")]
-    limit: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -267,7 +248,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Update existing items by UUID. Strips unchanged schematic symbol definitions and transforms footprint children on move/rotate. Requires --allow-writes.",
+        description = "Update items by UUID. Edit PCB fields through their parent footprint. A failed batch can apply some edits. Read back every target before retrying. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -305,23 +286,14 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Search or list KiCad symbol, footprint, or design-block libraries. Pass `query` (substring/glob), batch `queries`, or omit both to list entries in `library`. Auto-loads headless libraries.",
+        description = "Search symbols, footprints or design blocks. Returns nickname:entry strings in items. Use exact: true to check known IDs (returns found/missing), libraries_only: true for a {nickname: count} map, or offset/limit for single queries and listings. Auto-loads headless libraries.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn library_search(
         &self,
-        Parameters(p): Parameters<LibrarySearchParams>,
+        Parameters(p): Parameters<LibrarySearchRequest>,
     ) -> CallToolResult {
-        self.run(move |s| {
-            s.library_search(
-                p.kind,
-                p.query.as_deref(),
-                p.queries.as_deref(),
-                p.library.as_deref(),
-                p.limit,
-            )
-        })
-        .await
+        self.run(move |s| s.library_search(p)).await
     }
 }
 
@@ -423,7 +395,59 @@ fn strip_value_boilerplate(value: &mut Value) {
 fn into_tool_result(result: Result<Value>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
-        Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if let Some(kicad_ipc_client::Error::UpdateBatch {
+                status,
+                expected,
+                results,
+            }) = error.downcast_ref()
+            {
+                let outcomes = results
+                    .iter()
+                    .enumerate()
+                    .map(|(index, result)| {
+                        let mut entry = Map::new();
+                        entry.insert("reply_index".into(), json!(index));
+                        entry.insert(
+                            "status".into(),
+                            json!(
+                                result
+                                    .status
+                                    .as_ref()
+                                    .map_or("ISC_UNKNOWN", |s| s.code().as_str_name())
+                            ),
+                        );
+                        if let Some(msg) = result
+                            .status
+                            .as_ref()
+                            .map(|s| s.error_message.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry.insert("message".into(), json!(msg));
+                        }
+                        if let Some(id) = result
+                            .item
+                            .as_ref()
+                            .and_then(|i| proto::decode_any_uuid(i).ok().flatten())
+                        {
+                            entry.insert("id".into(), json!(id));
+                        }
+                        entry.insert("payload_returned".into(), json!(result.item.is_some()));
+                        Value::Object(entry)
+                    })
+                    .collect::<Vec<_>>();
+                let detail = json!({
+                    "error": message,
+                    "status": status.as_str_name(),
+                    "requested": expected,
+                    "missing_results": expected.saturating_sub(results.len()),
+                    "results": outcomes,
+                });
+                return CallToolResult::error(vec![ContentBlock::text(detail.to_string())]);
+            }
+            CallToolResult::error(vec![ContentBlock::text(message)])
+        }
     }
 }
 
@@ -431,6 +455,50 @@ fn default_library_timeout_s() -> f64 {
     60.0
 }
 
-fn default_search_limit() -> usize {
-    100
+#[cfg(test)]
+mod tests {
+    use proto::kiapi::common::{
+        commands::{ItemStatus, ItemStatusCode, ItemUpdateResult},
+        types::ItemRequestStatus,
+    };
+
+    use super::*;
+
+    #[test]
+    fn batch_errors_report_all_available_statuses_and_missing_replies() {
+        let outcome = |code: ItemStatusCode, msg: &str| ItemUpdateResult {
+            status: Some(ItemStatus {
+                code: code.into(),
+                error_message: msg.into(),
+            }),
+            ..Default::default()
+        };
+        let error = kicad_ipc_client::Error::UpdateBatch {
+            status: ItemRequestStatus::IrsOk,
+            expected: 4,
+            results: vec![
+                outcome(ItemStatusCode::IscInvalidType, "unsupported item"),
+                outcome(ItemStatusCode::IscOk, ""),
+                ItemUpdateResult::default(),
+            ],
+        };
+        let response = into_tool_result(Err(error.into()));
+        assert_eq!(response.is_error, Some(true));
+        assert!(response.structured_content.is_none());
+        let text = response
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .expect("batch error text");
+        let detail: Value = serde_json::from_str(&text.text).expect("JSON batch detail");
+        assert_eq!(detail["status"], "IRS_OK");
+        assert_eq!(detail["missing_results"], 1);
+        assert_eq!(detail["results"][0]["status"], "ISC_INVALID_TYPE");
+        assert_eq!(detail["results"][0]["message"], "unsupported item");
+        assert!(detail["results"][0].get("id").is_none());
+        assert_eq!(detail["results"][1]["status"], "ISC_OK");
+        assert!(detail["results"][1].get("message").is_none());
+        assert_eq!(detail["results"][1]["payload_returned"], false);
+        assert_eq!(detail["results"][2]["status"], "ISC_UNKNOWN");
+    }
 }

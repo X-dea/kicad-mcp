@@ -299,7 +299,8 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
             .contains("writes disabled")
     );
 
-    // Out-of-range library_search limit fails closed before touching KiCad.
+    // Out-of-range library_search limit and invalid pagination/nickname flags
+    // fail closed before touching KiCad.
     let bad_limit = client
         .call_tool("library_search", json!({ "limit": 0 }))
         .await;
@@ -309,6 +310,29 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
             .as_str()
             .expect("error text")
             .contains("1..=2000")
+    );
+    let bad_offset = client
+        .call_tool("library_search", json!({ "queries": ["R"], "offset": 5 }))
+        .await;
+    assert_eq!(bad_offset["result"]["isError"], json!(true));
+    assert!(
+        bad_offset["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("offset")
+    );
+    let bad_libs_only = client
+        .call_tool(
+            "library_search",
+            json!({ "library": "Device", "libraries_only": true }),
+        )
+        .await;
+    assert_eq!(bad_libs_only["result"]["isError"], json!(true));
+    assert!(
+        bad_libs_only["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("libraries_only")
     );
 
     // sch_select_sheet requires a path/UUID string rather than an unvalidated
@@ -495,10 +519,18 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
         pcb_export_schema.contains("\"top_only\"") && pcb_export_schema.contains("\"bottom_only\""),
         "pcb_export should expose single-side copper presets top_only and bottom_only"
     );
+    let lib_search_props = &by_name["library_search"]["inputSchema"]["properties"];
+    assert!(lib_search_props.get("exact").is_some());
+    assert!(lib_search_props.get("libraries_only").is_some());
+    assert!(lib_search_props.get("offset").is_some());
+    assert_eq!(lib_search_props["limit"]["default"], json!(25));
+    let sch_netlist_props = &by_name["sch_netlist"]["inputSchema"]["properties"];
+    assert_eq!(sch_netlist_props["verbose"]["default"], json!(false));
     let audit = &by_name["pcb_audit_geometry"]["inputSchema"]["properties"];
     assert!(audit.get("check_rule_areas").is_none());
     assert!(audit.get("keepout_areas").is_none());
     for audit_prop in [
+        "require_routing",
         "min_miter_length_mm",
         "check_octilinear",
         "forbid_t_junctions",

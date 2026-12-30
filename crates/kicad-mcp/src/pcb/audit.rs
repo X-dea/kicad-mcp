@@ -61,7 +61,7 @@ struct ReferencePlaneCheckSpec {
 }
 
 /// Optional silkscreen coverage, orientation, and via/pad overlap checks.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SilkscreenAuditSpec {
     /// Flag schematic/BOM footprints without a visible nonempty `Reference`
@@ -84,6 +84,9 @@ struct SilkscreenAuditSpec {
 pub(crate) struct GeometryAuditRequest {
     /// Active PCB handle.
     handle: String,
+    /// Fail when there are no tracks or arcs. Enable for routed board reviews.
+    #[serde(default)]
+    require_routing: bool,
     /// Min interior bend angle between same-layer tracks in degrees (default
     /// `130`).
     min_angle_deg: Option<f64>,
@@ -326,7 +329,9 @@ impl Session {
         let silkscreen_ok = silkscreen_report
             .as_ref()
             .is_none_or(|r| r.violations.is_empty());
-        let passed = angle_violations.is_empty()
+        let has_routing = !tracks.is_empty() || !arcs.is_empty();
+        let passed = (!req.require_routing || has_routing)
+            && angle_violations.is_empty()
             && octilinear_violations.is_empty()
             && short_miter_violations.is_empty()
             && alignment_violations.is_empty()
@@ -337,6 +342,9 @@ impl Session {
 
         let mut report = json!({
             "passed": passed,
+            "has_routing": has_routing,
+            "require_routing": req.require_routing,
+            "silkscreen_checks": req.silkscreen,
             "min_angle_deg": min_angle_deg,
             "min_miter_length_mm": min_miter_length_mm,
             "checked_tracks": tracks.len(),

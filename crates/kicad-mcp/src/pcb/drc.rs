@@ -80,13 +80,17 @@ impl Session {
         };
         let result = self.client()?.run_drc(&board, options, timeout)?;
         let endpoints = self.resolve_unconnected_endpoints(&board, &result)?;
-        Ok(format_ipc_drc_report(
+        let mut report = format_ipc_drc_report(
             &result,
             unsaved_changes,
             &endpoints,
             req.unconnected_only,
             net_filter.as_deref(),
-        ))
+        );
+        if let Some(fields) = report.as_object_mut() {
+            fields.insert("libraries_loaded".into(), json!(self.libraries_loaded()));
+        }
+        Ok(report)
     }
 
     fn resolve_unconnected_endpoints(

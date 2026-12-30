@@ -25,6 +25,17 @@ struct SelectSheetParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct NetlistParams {
+    /// Active schematic handle.
+    handle: String,
+    /// Include raw protobuf `SheetPath` UUIDs and connected `items` UUIDs
+    /// (default `false`).
+    #[serde(default)]
+    verbose: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct PlaceSymbolsParams {
     /// Active schematic handle.
     handle: String,
@@ -137,11 +148,11 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Read KiCad's computed schematic nets and connected sheet/item UUIDs.",
+        description = "Read schematic nets with sheet paths and distinct reference.pin names (e.g. R1.2) per sheet in sheets[].pins. Pass verbose: true for raw SheetPath and all connected item UUIDs.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn sch_netlist(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
-        self.run(move |s| s.sch_netlist(&p.handle)).await
+    async fn sch_netlist(&self, Parameters(p): Parameters<NetlistParams>) -> CallToolResult {
+        self.run(move |s| s.sch_netlist(&p.handle, p.verbose)).await
     }
 
     #[tool(

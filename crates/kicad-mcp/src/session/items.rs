@@ -8,7 +8,7 @@ use kicad_ipc_proto as proto;
 use prost::{Message, Name};
 use prost_types::Any;
 use proto::kiapi::{
-    board::types::FootprintInstance,
+    board::types::{Field, FootprintInstance},
     common::types::{DocumentSpecifier, KiCadObjectType, Kiid},
     schematic::types::SchematicSymbolInstance,
 };
@@ -77,7 +77,18 @@ impl Session {
         let mut decoded = Vec::with_capacity(items.len());
         let mut ids = Vec::new();
         let mut seen_ids = HashSet::with_capacity(items.len());
-        for entry in items {
+        for (index, entry) in items.into_iter().enumerate() {
+            if entry.type_name == Field::full_name() {
+                let parent = entry
+                    .data
+                    .get("text")
+                    .and_then(|t| t.pointer("/parent/value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("<parent UUID>");
+                anyhow::bail!(
+                    "item #{index} is a PCB field. No edits sent. Update its parent FootprintInstance {parent} or use pcb_move_footprints"
+                );
+            }
             let dynamic = proto::decode_dynamic_json(&entry.type_name, Value::Object(entry.data))?;
             let id = proto::dynamic_message_uuid(&dynamic)
                 .filter(|id| !id.trim().is_empty())
@@ -272,10 +283,7 @@ struct EditedFieldPose {
     angle: Option<proto::kiapi::common::types::Angle>,
 }
 
-fn edited_field_placement(
-    incoming: &Option<proto::kiapi::board::types::Field>,
-    previous: &Option<proto::kiapi::board::types::Field>,
-) -> EditedFieldPose {
+fn edited_field_placement(incoming: &Option<Field>, previous: &Option<Field>) -> EditedFieldPose {
     let Some(in_text) = incoming
         .as_ref()
         .and_then(|f| f.text.as_ref())
@@ -691,6 +699,31 @@ mod tests {
                 y_nm: 47_000_000,
             })
         );
+    }
+
+    #[test]
+    fn standalone_pcb_field_stops_the_entire_batch_before_ipc() {
+        let mut session = Session::new(crate::Config {
+            allow_writes: true,
+            ..Default::default()
+        })
+        .expect("writable session");
+        let doc = DocumentSpecifier {
+            r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
+            ..Default::default()
+        };
+        let board = session.remember(doc).expect("remember test board");
+        let handle = board["handle"].as_str().expect("board handle");
+        let items = serde_json::from_value(json!([
+            {"type":"kiapi.board.types.BoardText", "data":{"id":{"value":"text-id"}}},
+            {"type":"kiapi.board.types.Field", "data":{"text":{"parent":{"value":"parent-id"}}}}
+        ]))
+        .expect("valid request items");
+        let error = session
+            .update_items(handle, items)
+            .expect_err("field requires parent");
+        assert!(error.to_string().contains("parent-id"));
+        assert!(session.client.is_none());
     }
 
     #[test]
