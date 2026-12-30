@@ -90,10 +90,13 @@ pub(crate) struct BoardDesignRulesUpdateRequest {
     min_resolved_spokes: Option<i32>,
     /// Netclass updates merged by name.
     net_classes: Option<Vec<NetClassRuleSpec>>,
-    /// Per-net updates use persistent full-name patterns by default. Choose
-    /// `mode: "direct"` for schematic-managed assignments.
+    /// Preferred for single-net rules: defaults to persistent escaped patterns
+    /// and resolves bare names (e.g. `DP` -> `/DP`) against board nets. Use
+    /// `mode: "direct"` only for multi-class schematic-managed assignments.
     net_class_assignments: Option<Vec<NetClassAssignmentSpec>>,
-    /// Native KiCad netclass patterns merged by pattern text.
+    /// Wildcard or regex KiCad netclass patterns (e.g. `"/PWR/*"`) matched
+    /// against full net paths (e.g. `"/DP"`), merged by pattern text. Prefer
+    /// `net_class_assignments` for single nets.
     net_class_patterns: Option<Vec<NetClassPatternSpec>>,
 }
 

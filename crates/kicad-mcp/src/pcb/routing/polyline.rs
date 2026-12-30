@@ -308,6 +308,36 @@ pub(super) fn segments_intersect(
         || (o4.abs() <= EPS && on_seg(b1, b2, a2))
 }
 
+/// Returns the minimum Euclidean distance in millimetres between two closed
+/// line segments `a1->a2` and `b1->b2`.
+pub(super) fn segment_distance(
+    a1: (f64, f64),
+    a2: (f64, f64),
+    b1: (f64, f64),
+    b2: (f64, f64),
+) -> f64 {
+    if segments_intersect(a1, a2, b1, b2) {
+        return 0.0;
+    }
+    point_to_segment_distance(a1, b1, b2)
+        .min(point_to_segment_distance(a2, b1, b2))
+        .min(point_to_segment_distance(b1, a1, a2))
+        .min(point_to_segment_distance(b2, a1, a2))
+}
+
+fn point_to_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-18 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    (p.0 - proj_x).hypot(p.1 - proj_y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +487,25 @@ mod tests {
             (0.0, 1.0),
             (2.0, 1.0)
         ));
+    }
+
+    #[test]
+    fn segment_distance_measures_zero_for_intersections_and_exact_perpendicular_gaps() {
+        assert_eq!(
+            segment_distance((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0)),
+            0.0
+        );
+        // Parallel 45° segments shifted vertically by 0.4 mm are separated by
+        // 0.4 / sqrt(2) mm perpendicularly.
+        let diag_gap = segment_distance((20.0, 20.7), (20.5, 20.2), (20.0, 20.3), (20.5, 19.8));
+        assert!((diag_gap - 0.4 / std::f64::consts::SQRT_2).abs() < 1e-9);
+        // Endpoint projection onto interior of opposite segment.
+        assert!(
+            (segment_distance((1.0, 1.0), (1.0, 3.0), (0.0, 0.0), (2.0, 0.0)) - 1.0).abs() < 1e-9
+        );
+        // Degenerate zero-length segment falls back to point distance.
+        assert!(
+            (segment_distance((0.0, 0.0), (0.0, 0.0), (3.0, 4.0), (3.0, 4.0)) - 5.0).abs() < 1e-9
+        );
     }
 }

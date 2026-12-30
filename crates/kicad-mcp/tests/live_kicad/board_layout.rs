@@ -636,9 +636,15 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
     assert_eq!(drc["unconnected_count"], json!(0), "DRC unconnected: {drc}");
     assert_eq!(drc["parity_count"], json!(0), "DRC parity: {drc}");
 
-    // 10. Visual exports: 2D PNG + 3D top/bottom orthographic PNG renders.
+    // 10. Visual exports: 2D PNG (full stackup + single-side `top_only`) + 3D
+    //     top/bottom orthographic PNG renders.
     for (fmt, rel, extra) in [
         ("png", "out/pcb-2d.png", json!({ "dpi": 150 })),
+        (
+            "png",
+            "out/pcb-top-only.png",
+            json!({ "dpi": 150, "side": "top_only" }),
+        ),
         (
             "render_top",
             "out/pcb-top.png",
@@ -670,6 +676,19 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
                 .is_empty(),
             "output_path should be populated for {fmt}: {resp}"
         );
+        assert!(
+            resp["output_files"].as_array().is_some_and(
+                |files| files.len() == 1 && files[0]["bytes"].as_u64().unwrap_or(0) > 0
+            ),
+            "output_files should report non-empty verified file for {fmt}: {resp}"
+        );
+        if rel == "out/pcb-top-only.png" {
+            assert_eq!(
+                resp["layers"],
+                json!(["BL_F_Cu", "BL_F_SilkS", "BL_Edge_Cuts"]),
+                "top_only preset should plot only top copper, silkscreen, and edge cuts: {resp}"
+            );
+        }
         assert_eq!(
             &fs::read(&out_file).expect("read png")[..4],
             b"\x89PNG",

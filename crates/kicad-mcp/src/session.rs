@@ -30,7 +30,9 @@ mod jobs;
 mod library;
 
 pub(crate) use items::{ItemUpdate, items_json};
-pub(crate) use jobs::ensure_job_succeeded;
+pub(crate) use jobs::{
+    ExportOutputs, ExportTargetKind, ensure_job_succeeded, validate_export_target,
+};
 pub(crate) use library::{LibraryKind, parse_library_id};
 
 /// KiCad document kind for `open_document`.
@@ -314,24 +316,72 @@ impl Session {
 
     /// Closes an open document and releases its session handle (plus any
     /// sheet-scoped handles for the same document) without shifting other
-    /// active handles. Requires `--allow-writes` when attached to a GUI.
+    /// active handles. Passing a sheet-view handle created by
+    /// `sch_select_sheet` only releases that view handle and leaves the
+    /// underlying schematic open. Closing a real document requires
+    /// `--allow-writes` when attached to a GUI.
     pub(crate) fn close_document(&mut self, handle: &str) -> Result<Value> {
+        let doc = self.document(handle)?;
+        if is_sheet_view(&doc) {
+            let parent_handle = self.root_handle_for(&doc);
+            self.documents.remove(handle);
+            let mut out = json!({
+                "closed": true,
+                "document_closed": false,
+                "sheet_view_only": true,
+                "handle": handle,
+            });
+            if let (Some(parent), Some(obj)) = (parent_handle, out.as_object_mut()) {
+                obj.insert("parent_handle".into(), Value::String(parent));
+            }
+            return Ok(out);
+        }
         if !self.config.headless {
             self.write_gate()?;
         }
-        let mut doc = self.document(handle)?;
-        strip_sheet_path(&mut doc);
-        self.client()?.close_document(&doc)?;
-        let closed_key = normalize_document_key(&doc);
-        self.documents.retain(|_, existing| {
+        let mut root_doc = doc;
+        strip_sheet_path(&mut root_doc);
+        self.client()?.close_document(&root_doc)?;
+        let closed_key = normalize_document_key(&root_doc);
+        let mut released_sheet_handles = Vec::new();
+        self.documents.retain(|existing_handle, existing| {
             let mut normalized = normalize_document_key(existing);
             strip_sheet_path(&mut normalized);
-            normalized != closed_key
+            let same_doc = normalized == closed_key;
+            if same_doc && existing_handle != handle {
+                released_sheet_handles.push(existing_handle.clone());
+            }
+            !same_doc
         });
         if self.documents.is_empty() {
             self.libraries_loaded = false;
         }
-        Ok(json!({ "closed": true, "handle": handle }))
+        let mut out = json!({
+            "closed": true,
+            "document_closed": true,
+            "handle": handle,
+        });
+        if !released_sheet_handles.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert(
+                "released_sheet_handles".into(),
+                json!(released_sheet_handles),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Finds the active root (unscoped) handle sharing the underlying document
+    /// with `doc`, if one is registered.
+    pub(crate) fn root_handle_for(&self, doc: &DocumentSpecifier) -> Option<String> {
+        let mut root = doc.clone();
+        strip_sheet_path(&mut root);
+        let root_key = normalize_document_key(&root);
+        self.documents
+            .iter()
+            .find(|(_, spec)| normalize_document_key(spec) == root_key)
+            .map(|(h, _)| h.clone())
     }
 
     /// Enforces `--allow-writes` (fail-closed).
@@ -452,10 +502,13 @@ fn doc_project_dir(doc: &DocumentSpecifier) -> Option<PathBuf> {
         .or_else(|| Some(path.to_owned()))
 }
 
-fn strip_sheet_path(doc: &mut DocumentSpecifier) {
-    if doc.r#type() == DocumentType::DoctypeSchematic
+fn is_sheet_view(doc: &DocumentSpecifier) -> bool {
+    doc.r#type() == DocumentType::DoctypeSchematic
         && matches!(doc.identifier, Some(Identifier::SheetPath(_)))
-    {
+}
+
+fn strip_sheet_path(doc: &mut DocumentSpecifier) {
+    if is_sheet_view(doc) {
         doc.identifier = None;
     }
 }
@@ -796,5 +849,63 @@ mod tests {
             .recover_headless_after_error(Err(connect_err().into()))
             .expect_err("attach connect error");
         assert!(attach.document("1").is_ok());
+    }
+
+    #[test]
+    fn close_document_on_sheet_view_releases_only_the_view_and_keeps_parent_open() {
+        let mut session = Session::new(Config::default()).expect("read-only attach session");
+        let project = proto::kiapi::common::types::ProjectSpecifier {
+            name: "demo".into(),
+            path: "/tmp/demo".into(),
+        };
+        let root_doc = DocumentSpecifier {
+            r#type: DocumentType::DoctypeSchematic as i32,
+            identifier: None,
+            project: Some(project.clone()),
+        };
+        let sheet_doc = DocumentSpecifier {
+            r#type: DocumentType::DoctypeSchematic as i32,
+            identifier: Some(Identifier::SheetPath(
+                proto::kiapi::common::types::SheetPath {
+                    path: vec![proto::kiapi::common::types::Kiid {
+                        value: "root-uuid".into(),
+                    }],
+                    path_human_readable: "/".into(),
+                },
+            )),
+            project: Some(project),
+        };
+
+        let root_h = session.remember(root_doc).expect("remember root")["handle"]
+            .as_str()
+            .expect("root handle")
+            .to_owned();
+        let sheet_h = session.remember(sheet_doc).expect("remember sheet")["handle"]
+            .as_str()
+            .expect("sheet handle")
+            .to_owned();
+        assert_eq!(root_h, "1");
+        assert_eq!(sheet_h, "2");
+
+        let closed = session
+            .close_document(&sheet_h)
+            .expect("closing sheet view must not require KiCad IPC or --allow-writes");
+        assert_eq!(
+            closed,
+            json!({
+                "closed": true,
+                "document_closed": false,
+                "sheet_view_only": true,
+                "handle": "2",
+                "parent_handle": "1",
+            })
+        );
+        assert!(session.document(&sheet_h).is_err());
+        assert!(session.document(&root_h).is_ok());
+
+        // Closing the root handle in read-only attach mode still fails closed
+        // on the write gate.
+        assert!(session.close_document(&root_h).is_err());
+        assert!(session.document(&root_h).is_ok());
     }
 }

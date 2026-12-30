@@ -1,6 +1,6 @@
 //! Schematic graphical, BOM, and netlist exports.
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use kicad_ipc_client::SchematicBomConfig;
@@ -13,15 +13,19 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Session, session::ensure_job_succeeded};
+use crate::{
+    Session,
+    session::{ExportOutputs, ExportTargetKind, ensure_job_succeeded, validate_export_target},
+};
 
 /// Schematic export format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SchematicExportFormat {
-    /// SVG files in `output_path` directory.
+    /// SVG files in `output_path` directory (all sheets).
     Svg,
-    /// PNG file (active sheet) or directory (all sheets); optional `dpi`.
+    /// PNG file (active sheet when `output_path` ends with `.png`) or directory
+    /// (all sheets otherwise); optional `dpi`.
     Png,
     /// Single PDF file at `output_path`.
     Pdf,
@@ -34,14 +38,28 @@ pub(crate) enum SchematicExportFormat {
     NetlistSexpr,
 }
 
+impl SchematicExportFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Svg => "svg",
+            Self::Png => "png",
+            Self::Pdf => "pdf",
+            Self::Bom => "bom",
+            Self::NetlistXml => "netlist_xml",
+            Self::NetlistSexpr => "netlist_sexpr",
+        }
+    }
+}
+
 /// Request payload for schematic graphical, BOM, and netlist exports.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SchematicExportRequest {
     /// Active schematic handle.
     handle: String,
-    /// Output directory (`svg`/multi-sheet `png`) or file path (relative to
-    /// project).
+    /// Output directory (`svg`, multi-sheet `png`) or file path (`.png`
+    /// single-sheet `png`, `pdf`, `bom`, `netlist_*`), resolved relative to the
+    /// project directory (not server cwd) unless absolute.
     output_path: String,
     /// Export format.
     format: SchematicExportFormat,
@@ -96,17 +114,7 @@ impl Session {
 
         let doc = self.require_document(&handle, DocumentType::DoctypeSchematic)?;
         let resolved = self.resolve_doc_path(&doc, &output_path)?;
-        let extension = match format {
-            SchematicExportFormat::Svg => Some("svg"),
-            SchematicExportFormat::Png
-                if !resolved
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png")) =>
-            {
-                Some("png")
-            }
-            _ => None,
-        };
+        let target_kind = resolve_schematic_export_target(format, &output_path, &resolved)?;
         if self.config().headless
             && matches!(
                 format,
@@ -118,18 +126,19 @@ impl Session {
 
         let (mut response, outputs) = self.run_export_job(
             &doc,
-            || ExportOutputs::prepare(&resolved, extension),
+            || ExportOutputs::prepare(&resolved, target_kind),
             |client, doc, outputs| {
-                let path = &outputs.job_path;
+                let path = outputs.job_path();
                 match format {
                     SchematicExportFormat::Svg => {
                         client.export_schematic_svg(doc, path, SchematicJobSheetMode::SjsmAllSheets)
                     }
                     SchematicExportFormat::Png => {
-                        let mode = if extension.is_some() {
-                            SchematicJobSheetMode::SjsmAllSheets
-                        } else {
-                            SchematicJobSheetMode::SjsmSingleSheet
+                        let mode = match target_kind {
+                            ExportTargetKind::Directory { .. } => {
+                                SchematicJobSheetMode::SjsmAllSheets
+                            }
+                            ExportTargetKind::File => SchematicJobSheetMode::SjsmSingleSheet,
                         };
                         client.export_schematic_png(doc, path, mode, Some(dpi.unwrap_or(200)))
                     }
@@ -161,7 +170,7 @@ impl Session {
             },
         )?;
         ensure_job_succeeded("sch_export", &response)?;
-        let files = outputs.finish(&response.output_path)?;
+        let files = outputs.finish("sch_export", &response.output_path)?;
         response.output_path = files.iter().map(|(path, _)| path.clone()).collect();
         let mut payload = proto::encode_typed_json(&response)?;
         let output_files = Value::Array(
@@ -178,119 +187,54 @@ impl Session {
     }
 }
 
-/// A fresh directory on the destination filesystem isolates this job from
-/// stale files, even when KiCad reports only a directory or no paths at all.
-struct ExportOutputs<'a> {
-    directory: tempfile::TempDir,
-    destination: &'a Path,
-    extension: Option<&'static str>,
-    job_path: String,
-}
-
-impl<'a> ExportOutputs<'a> {
-    fn prepare(destination: &'a Path, extension: Option<&'static str>) -> Result<Self> {
-        let parent = if extension.is_some() {
-            destination
-        } else {
-            destination
-                .parent()
-                .context("expected an output filename")?
-        };
-        fs::create_dir_all(parent)?;
-        let directory = tempfile::tempdir_in(parent)?;
-        let mut path = directory.path().to_path_buf();
-        if extension.is_none() {
-            path.push(
-                destination
-                    .file_name()
-                    .context("expected an output filename")?,
-            );
-        }
-        let job_path = path
-            .to_str()
-            .context("output path must be valid UTF-8")?
-            .to_owned();
-        Ok(Self {
-            directory,
-            destination,
-            extension,
-            job_path,
-        })
-    }
-
-    /// Validates the entire job before replacing individual files. If a later
-    /// rename fails, the error reports how many files were already replaced.
-    fn finish(self, reported: &[String]) -> Result<Vec<(String, u64)>> {
-        let root = self.directory.path();
-        let mut files = Vec::new();
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let path = entry.path();
-            let expected = match self.extension {
-                Some(ext) => path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(ext)),
-                None => path == Path::new(&self.job_path),
-            };
-            if !expected {
-                continue;
-            }
-            ensure!(
-                entry.file_type()?.is_file(),
-                "expected a regular export file at {}",
-                path.display()
-            );
-            let size = entry.metadata()?.len();
-            ensure!(
-                size > 0,
-                "schematic export `{}` is empty (0 bytes)",
-                path.display()
-            );
-            let destination = if self.extension.is_some() {
-                self.destination.join(entry.file_name())
-            } else {
-                self.destination.to_owned()
-            };
-            ensure!(
-                !destination.is_dir(),
-                "export target is a directory: {}",
-                destination.display()
-            );
-            let final_path = destination
-                .to_str()
-                .context("output path must be valid UTF-8")?
-                .to_owned();
-            files.push((path, final_path, size));
-        }
+fn resolve_schematic_export_target(
+    format: SchematicExportFormat,
+    raw_path: &str,
+    resolved: &Path,
+) -> Result<ExportTargetKind> {
+    let trailing_sep = raw_path.ends_with('/') || raw_path.ends_with('\\');
+    if matches!(format, SchematicExportFormat::Svg) && !resolved.is_dir() && !trailing_sep {
         ensure!(
-            !files.is_empty(),
-            "sch_export produced no output files for `{}`",
-            self.destination.display()
+            !resolved
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg")),
+            "sch_export format `svg` expects an output directory, not a `.svg` file path (`{}`)",
+            resolved.display()
         );
-        for name in reported.iter().filter(|s| !s.is_empty()) {
-            let path = root.join(name);
-            ensure!(
-                path == root || files.iter().any(|(src, _, _)| src == &path),
-                "missing or unexpected schematic export `{name}`"
-            );
-        }
-        files.sort();
-        let mut published = Vec::with_capacity(files.len());
-        for (source, target, size) in files {
-            fs::rename(&source, &target).with_context(|| {
-                format!(
-                    "could not install schematic export `{target}` after writing {} file(s)",
-                    published.len()
-                )
-            })?;
-            published.push((target, size));
-        }
-        Ok(published)
     }
+    let target_kind = match format {
+        SchematicExportFormat::Svg => ExportTargetKind::Directory {
+            extension: Some("svg"),
+        },
+        SchematicExportFormat::Png
+            if resolved.is_dir()
+                || trailing_sep
+                || !resolved
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png")) =>
+        {
+            ExportTargetKind::Directory {
+                extension: Some("png"),
+            }
+        }
+        _ => ExportTargetKind::File,
+    };
+    validate_export_target(
+        "sch_export",
+        format.as_str(),
+        raw_path,
+        resolved,
+        target_kind,
+    )?;
+    Ok(target_kind)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use proto::kiapi::common::types::{DocumentSpecifier, ProjectSpecifier};
+
     use super::*;
     use crate::Config;
 
@@ -332,61 +276,129 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_empty_outputs_leave_the_previous_export_intact() {
-        let dir = tempfile::tempdir().expect("destination");
-        let path = dir.path().join("file.pdf");
-        fs::write(&path, b"previous").expect("existing file");
-        let outputs = ExportOutputs::prepare(&path, None).expect("prepare empty job");
-        assert!(outputs.finish(&[]).is_err());
-        let outputs = ExportOutputs::prepare(&path, None).expect("prepare PDF job");
-        fs::write(&outputs.job_path, b"").expect("write blank");
-        assert!(
-            outputs
-                .finish(&[])
-                .expect_err("empty PDF")
-                .to_string()
-                .contains("0 bytes")
-        );
-        assert_eq!(fs::read(&path).expect("old export"), b"previous");
-        let outputs = ExportOutputs::prepare(&path, None).expect("prepare replacement");
-        fs::write(&outputs.job_path, b"current").expect("write replacement");
-        let files = outputs
-            .finish(&[])
-            .expect("single file without a reported path");
-        assert_eq!(files[0].1, 7);
-        assert_eq!(fs::read(path).expect("new export"), b"current");
+    fn sch_export_rejects_svg_file_path_and_directory_for_file_format() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = Session::new(Config {
+            allow_writes: true,
+            ..Default::default()
+        })
+        .expect("writable session");
+        let handle = session
+            .remember(DocumentSpecifier {
+                r#type: DocumentType::DoctypeSchematic as i32,
+                project: Some(ProjectSpecifier {
+                    name: "demo".into(),
+                    path: dir.path().to_string_lossy().into_owned(),
+                }),
+                ..Default::default()
+            })
+            .expect("remember schematic")["handle"]
+            .as_str()
+            .expect("handle")
+            .to_owned();
+
+        let svg_file_err = session
+            .sch_export(SchematicExportRequest {
+                handle: handle.clone(),
+                output_path: "out/schematic.svg".into(),
+                format: SchematicExportFormat::Svg,
+                dpi: None,
+                exclude_dnp: None,
+                group_symbols: None,
+                bom_preset: None,
+            })
+            .expect_err(".svg file path must be rejected for directory-based svg export");
+        assert!(svg_file_err.to_string().contains("output directory"));
+
+        let pdf_dir_err = session
+            .sch_export(SchematicExportRequest {
+                handle,
+                output_path: "out/pdf_dir/".into(),
+                format: SchematicExportFormat::Pdf,
+                dpi: None,
+                exclude_dnp: None,
+                group_symbols: None,
+                bom_preset: None,
+            })
+            .expect_err("trailing slash must be rejected for pdf file export");
+        assert!(pdf_dir_err.to_string().contains("output file path"));
     }
 
     #[test]
-    fn directory_exports_verify_only_the_current_sheets_and_all_reported_paths() {
-        let dir = tempfile::tempdir().expect("destination");
-        let path = dir.path();
-        fs::write(path.join("old.svg"), b"old").expect("previous output");
-        fs::write(path.join("empty.txt"), b"").expect("unrelated file");
-        let prepare = || ExportOutputs::prepare(path, Some("svg")).expect("prepare SVG");
-        assert!(prepare().finish(&[]).is_err());
-        let outputs = prepare();
-        fs::write(outputs.directory.path().join("new.svg"), b"new").expect("write sheet");
-        assert!(
-            outputs
-                .finish(&["new.svg".into(), "missing.svg".into()])
-                .is_err()
-        );
-        assert!(!path.join("new.svg").exists());
-        for reported_dir in [true, false] {
-            let outputs = prepare();
-            let mut reported = Vec::new();
-            if reported_dir {
-                reported.push(outputs.job_path.clone());
+    fn resolve_schematic_export_target_allows_existing_or_slashed_svg_and_png_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svg_dir = dir.path().join("plots.svg");
+        fs::create_dir(&svg_dir).expect("create plots.svg directory");
+        let png_dir = dir.path().join("plots.png");
+        fs::create_dir(&png_dir).expect("create plots.png directory");
+        let existing_svg_file = dir.path().join("existing.svg");
+        fs::write(&existing_svg_file, b"<svg/>").expect("create existing.svg file");
+
+        assert_eq!(
+            resolve_schematic_export_target(SchematicExportFormat::Svg, "plots.svg", &svg_dir)
+                .expect("existing directory named *.svg should be allowed"),
+            ExportTargetKind::Directory {
+                extension: Some("svg"),
             }
-            let root = outputs.directory.path();
-            fs::write(root.join("junk.txt"), b"").expect("unrelated file");
-            fs::write(root.join("sheet.svg"), b"sheet").expect("write sheet");
-            let files = outputs.finish(&reported).expect("verify SVG");
-            assert_eq!(
-                files,
-                vec![(path.join("sheet.svg").to_string_lossy().into_owned(), 5)]
-            );
-        }
+        );
+        assert_eq!(
+            resolve_schematic_export_target(
+                SchematicExportFormat::Svg,
+                "new_plots.svg/",
+                &dir.path().join("new_plots.svg"),
+            )
+            .expect("explicit trailing slash should be allowed as svg directory"),
+            ExportTargetKind::Directory {
+                extension: Some("svg"),
+            }
+        );
+        assert!(
+            resolve_schematic_export_target(
+                SchematicExportFormat::Svg,
+                "existing.svg/",
+                &existing_svg_file,
+            )
+            .expect_err("existing file with trailing slash must still be rejected")
+            .to_string()
+            .contains("output directory")
+        );
+        assert!(
+            resolve_schematic_export_target(
+                SchematicExportFormat::Svg,
+                "schematic.svg",
+                &dir.path().join("schematic.svg"),
+            )
+            .expect_err("non-existent .svg path without slash must be rejected")
+            .to_string()
+            .contains("output directory")
+        );
+
+        assert_eq!(
+            resolve_schematic_export_target(SchematicExportFormat::Png, "plots.png", &png_dir)
+                .expect("existing directory named *.png should export all sheets"),
+            ExportTargetKind::Directory {
+                extension: Some("png"),
+            }
+        );
+        assert_eq!(
+            resolve_schematic_export_target(
+                SchematicExportFormat::Png,
+                "plots.png/",
+                &dir.path().join("new_plots.png"),
+            )
+            .expect("explicit trailing slash should export all png sheets"),
+            ExportTargetKind::Directory {
+                extension: Some("png"),
+            }
+        );
+        assert_eq!(
+            resolve_schematic_export_target(
+                SchematicExportFormat::Png,
+                "sheet.png",
+                &dir.path().join("sheet.png"),
+            )
+            .expect("single-sheet .png file path"),
+            ExportTargetKind::File
+        );
     }
 }

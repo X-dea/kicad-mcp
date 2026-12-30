@@ -183,18 +183,30 @@ impl Session {
     ///
     /// Accepts a human-readable path (e.g. `"/"`, `"/Power"`) or leaf sheet
     /// UUID from `sch_summary`, verifying the sheet exists in the hierarchy.
+    /// The returned handle is a lightweight sheet view sharing the underlying
+    /// schematic with its parent handle.
     pub(crate) fn sch_select_sheet(&mut self, handle: &str, sheet_path: &str) -> Result<Value> {
         let doc = self.require_document(handle, DocumentType::DoctypeSchematic)?;
+        let parent_handle = self
+            .root_handle_for(&doc)
+            .unwrap_or_else(|| handle.to_owned());
         let sheets = self.client()?.schematic_hierarchy(&doc)?;
         let resolved_path = find_sheet_path(&sheets, sheet_path)
             .with_context(|| format!("sheet `{sheet_path}` not found in schematic hierarchy"))?;
+        let sheet_path_hr = resolved_path.path_human_readable.clone();
 
         let scoped = DocumentSpecifier {
             r#type: DocumentType::DoctypeSchematic as i32,
             identifier: Some(Identifier::SheetPath(resolved_path)),
             project: doc.project,
         };
-        self.remember(scoped)
+        let mut out = self.remember(scoped)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("sheet_view".into(), Value::Bool(true));
+            obj.insert("sheet_path".into(), Value::String(sheet_path_hr));
+            obj.insert("parent_handle".into(), Value::String(parent_handle));
+        }
+        Ok(out)
     }
 
     /// Reads KiCad's computed electrical schematic nets.

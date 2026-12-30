@@ -479,6 +479,22 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
                 .is_some(),
         "sch_export should expose bom format and BOM options"
     );
+    assert!(
+        by_name["sch_export"]["description"]
+            .as_str()
+            .expect("sch_export description")
+            .contains("project directory")
+            && by_name["pcb_export"]["description"]
+                .as_str()
+                .expect("pcb_export description")
+                .contains("project directory"),
+        "export tool descriptions should clarify project-relative output paths"
+    );
+    let pcb_export_schema = by_name["pcb_export"]["inputSchema"].to_string();
+    assert!(
+        pcb_export_schema.contains("\"top_only\"") && pcb_export_schema.contains("\"bottom_only\""),
+        "pcb_export should expose single-side copper presets top_only and bottom_only"
+    );
     let audit = &by_name["pcb_audit_geometry"]["inputSchema"]["properties"];
     assert!(audit.get("check_rule_areas").is_none());
     assert!(audit.get("keepout_areas").is_none());

@@ -132,7 +132,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Read PCB DRC constraints, layers, stackup and project netclasses. Persistent per-net rules appear in net_class_patterns. KiCad can rebuild direct net_class_assignments from the schematic.",
+        description = "Read PCB DRC constraints, layers, stackup, project netclasses, and assignments. Persistent per-net rules (including those written via `net_class_assignments`) appear in `net_class_patterns`; direct `net_class_assignments` can be rebuilt by KiCad from the schematic.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn pcb_design_rules(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
@@ -140,7 +140,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Update PCB DRC minimum constraints, netclasses and patterns. Per-net assignments default to persistent full-name patterns. Explicit direct mode supports multiple classes but schematic checks can replace them. Requires --allow-writes.",
+        description = "Update PCB DRC minimum constraints, netclasses, and net assignments. Prefer `net_class_assignments` for single nets (defaults to persistent escaped patterns and auto-resolves bare names like `DP` to `/DP` on the board); use `net_class_patterns` for wildcard/regex rules. Explicit `mode: \"direct\"` supports multiple classes but schematic checks can replace them. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -247,7 +247,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Route an edge-coupled differential pair along centerline waypoints (optional 45° `miter_mm`) with optional pad fan-in/fan-out, reporting lengths and skew. Requires --allow-writes.",
+        description = "Route an edge-coupled differential pair along centerline waypoints (optional 45° `miter_mm`) with optional 45° octilinear pad fan-in/fan-out, reporting lengths and skew. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -365,7 +365,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Export PCB artifacts: svg, png (2D plot, optional `side`/`dpi`), render_top/render_bottom (3D PNG), gerbers, drill, position (CSV), or step. Save first in headless mode. Requires --allow-writes.",
+        description = "Export PCB artifacts relative to the project directory (not server cwd): svg/png (file; 2D plot, optional `dpi` and `side` where `top`/`bottom`/`all` include all copper layers and `top_only`/`bottom_only` plot single-side copper, or explicit `layers`), render_top/render_bottom (file; 3D PNG), gerbers/drill (dir), position (CSV file), or step (file). Save first with `save_document` in headless mode. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

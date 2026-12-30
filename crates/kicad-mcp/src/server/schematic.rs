@@ -116,7 +116,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Create a session handle scoped to a specific schematic sheet (accepts a path like \"/\" or a sheet UUID from `sch_summary`).",
+        description = "Create a lightweight session handle scoped to a specific schematic sheet (accepts a path like \"/\" or a sheet UUID from `sch_summary`). Shares the underlying schematic with its parent handle and does not need to be closed separately (`close_document` on a sheet handle only releases the view).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn sch_select_sheet(
@@ -270,7 +270,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Export schematic as svg, png (optional `dpi`), pdf, bom (CSV; optional `exclude_dnp`/`group_symbols`/`bom_preset`), netlist_xml, or netlist_sexpr. Save first with `save_document` for headless svg/png/pdf/bom. Requires --allow-writes.",
+        description = "Export schematic relative to the project directory (not server cwd): svg (dir, all sheets), png (`.png` file = active sheet, otherwise dir = all sheets; optional `dpi`), pdf (file), bom (CSV file; optional `exclude_dnp`/`group_symbols`/`bom_preset`), netlist_xml (file), or netlist_sexpr (file). Save first with `save_document` for headless svg/png/pdf/bom. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

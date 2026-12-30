@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NetClassAssignmentSpec {
-    /// Exact net name, including future nets. A bare name can resolve to
-    /// `/<name>` on the board if no exact board or project name exists.
+    /// Net name (e.g. `"DP"`, `"/DP"`, `"+3V3"`, or a future net path). Bare
+    /// names auto-resolve to `/<name>` on the board when no exact board or
+    /// project key exists; persistent mode escapes regex characters
+    /// automatically.
     net: String,
     /// One class for persistent mode or multiple classes for direct mode.
     /// An empty list removes only the entry for the selected mode.
@@ -41,7 +43,9 @@ pub(super) enum AssignmentMode {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NetClassPatternSpec {
-    /// Native KiCad pattern against full net paths (e.g. `"/PWR/*"`).
+    /// Native KiCad wildcard/regex pattern matched against full net paths (e.g.
+    /// `"/PWR/*"`, `"/DP"`). KiCad also evaluates patterns as regexes; prefer
+    /// `net_class_assignments` for single nets (especially names with `+`).
     pattern: String,
     /// Class for matching nets. Only `""` removes the pattern.
     netclass: String,

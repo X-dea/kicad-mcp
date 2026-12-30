@@ -246,7 +246,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Close an open document and release its session handle (required in headless mode before opening a different project; requires --allow-writes when attached to a GUI).",
+        description = "Close an open document and release its session handle (plus any sheet-view handles for that schematic). Passing a sheet-view handle from `sch_select_sheet` only releases that view and leaves the underlying schematic open. Required in headless mode before opening a different project; requires --allow-writes when attached to a GUI.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

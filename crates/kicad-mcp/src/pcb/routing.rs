@@ -60,13 +60,13 @@ pub(crate) struct DiffPairRequest {
     gap_mm: Option<f64>,
     /// Copper layer (default `BL_F_Cu`).
     layer: Option<String>,
-    /// Fan-in pad start for positive trace.
+    /// Fan-in pad start for positive trace (routed via 45° octilinear dogleg).
     start_p_mm: Option<PointMm>,
-    /// Fan-in pad start for negative trace.
+    /// Fan-in pad start for negative trace (routed via 45° octilinear dogleg).
     start_n_mm: Option<PointMm>,
-    /// Fan-out pad end for positive trace.
+    /// Fan-out pad end for positive trace (routed via 45° octilinear dogleg).
     end_p_mm: Option<PointMm>,
-    /// Fan-out pad end for negative trace.
+    /// Fan-out pad end for negative trace (routed via 45° octilinear dogleg).
     end_n_mm: Option<PointMm>,
     /// Return raw protobuf JSON (default `false`).
     #[serde(default)]
@@ -189,15 +189,12 @@ impl Session {
             .iter()
             .map(|p| (p.x_mm, p.y_mm))
             .collect::<Vec<_>>();
-        let half_pitch = (width_mm + gap_mm) / 2.0;
         let (p_pts, n_pts) = plan_diff_pair_polylines(
             &center,
             req.miter_mm,
-            half_pitch,
-            req.start_p_mm,
-            req.start_n_mm,
-            req.end_p_mm,
-            req.end_n_mm,
+            DiffPairGeometry { width_mm, gap_mm },
+            req.start_p_mm.zip(req.start_n_mm),
+            req.end_p_mm.zip(req.end_n_mm),
         )?;
 
         let width_dist = geometry::distance_mm(width_mm)?;
@@ -387,17 +384,72 @@ pub(super) fn expand_track_segments(spec: &TrackSpec) -> Result<Vec<(Vector2, Ve
     }
 }
 
-type DiffPairRoutes = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+type Point2 = (f64, f64);
+type DiffPairRoutes = (Vec<Point2>, Vec<Point2>);
+type FanPair<'a> = (&'a [Point2], &'a [Point2]);
+
+/// Copper width and requested edge-to-edge gap for a differential pair.
+#[derive(Debug, Clone, Copy)]
+struct DiffPairGeometry {
+    width_mm: f64,
+    gap_mm: f64,
+}
+
+impl DiffPairGeometry {
+    fn pitch(self) -> f64 {
+        self.width_mm + self.gap_mm
+    }
+
+    fn half_pitch(self) -> f64 {
+        self.pitch() / 2.0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FanEnd {
+    Start,
+    End,
+}
+
+impl FanEnd {
+    const fn cross_error(self) -> &'static str {
+        match self {
+            Self::Start => {
+                "differential pair start fan-in traces would cross on the same layer; swap polarity via vias or reverse waypoints"
+            }
+            Self::End => {
+                "differential pair end fan-out traces would cross on the same layer; swap polarity via vias"
+            }
+        }
+    }
+
+    const fn short_prefix(self) -> &'static str {
+        match self {
+            Self::Start => "differential pair start fan-in traces would short on the same layer",
+            Self::End => "differential pair end fan-out traces would short on the same layer",
+        }
+    }
+}
 
 fn plan_diff_pair_polylines(
     center: &[(f64, f64)],
     miter_mm: Option<f64>,
-    half_pitch: f64,
-    start_p: Option<PointMm>,
-    start_n: Option<PointMm>,
-    end_p: Option<PointMm>,
-    end_n: Option<PointMm>,
+    geom: DiffPairGeometry,
+    start: Option<(PointMm, PointMm)>,
+    end: Option<(PointMm, PointMm)>,
 ) -> Result<DiffPairRoutes> {
+    ensure!(
+        geom.width_mm.is_finite()
+            && geom.width_mm > 0.0
+            && geom.gap_mm.is_finite()
+            && geom.gap_mm > 0.0,
+        "width_mm and gap_mm must be finite and positive"
+    );
+    for (p, n) in [start, end].into_iter().flatten() {
+        let _ = geometry::vector2_mm(p.x_mm, p.y_mm)?;
+        let _ = geometry::vector2_mm(n.x_mm, n.y_mm)?;
+    }
+
     let mitered;
     let route_center = if let Some(miter) = miter_mm {
         mitered = polyline::miter_polyline(center, miter)?;
@@ -405,6 +457,7 @@ fn plan_diff_pair_polylines(
     } else {
         center
     };
+    let half_pitch = geom.half_pitch();
     let left_pts = polyline::offset_polyline(route_center, -half_pitch)?;
     let right_pts = polyline::offset_polyline(route_center, half_pitch)?;
 
@@ -413,15 +466,11 @@ fn plan_diff_pair_polylines(
     let dist = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
     let mut cost_normal = 0.0_f64;
     let mut cost_swapped = 0.0_f64;
-    if let (Some(sp), Some(sn), Some(&l0), Some(&r0)) =
-        (start_p, start_n, left_pts.first(), right_pts.first())
-    {
+    if let (Some((sp, sn)), Some(&l0), Some(&r0)) = (start, left_pts.first(), right_pts.first()) {
         cost_normal += dist((sp.x_mm, sp.y_mm), l0) + dist((sn.x_mm, sn.y_mm), r0);
         cost_swapped += dist((sp.x_mm, sp.y_mm), r0) + dist((sn.x_mm, sn.y_mm), l0);
     }
-    if let (Some(ep), Some(en), Some(&ll), Some(&rl)) =
-        (end_p, end_n, left_pts.last(), right_pts.last())
-    {
+    if let (Some((ep, en)), Some(&ll), Some(&rl)) = (end, left_pts.last(), right_pts.last()) {
         cost_normal += dist((ep.x_mm, ep.y_mm), ll) + dist((en.x_mm, en.y_mm), rl);
         cost_swapped += dist((ep.x_mm, ep.y_mm), rl) + dist((en.x_mm, en.y_mm), ll);
     }
@@ -431,42 +480,232 @@ fn plan_diff_pair_polylines(
         (left_pts, right_pts)
     };
 
-    if let (Some(sp), Some(sn), Some(&p0), Some(&n0)) =
-        (start_p, start_n, p_pts.first(), n_pts.first())
+    if let (Some((sp, sn)), [p0, p1, ..], [n0, n1, ..]) =
+        (start, p_pts.as_slice(), n_pts.as_slice())
     {
-        ensure!(
-            !polyline::segments_intersect((sp.x_mm, sp.y_mm), p0, (sn.x_mm, sn.y_mm), n0),
-            "differential pair start fan-in traces would cross on the same layer; swap polarity via vias or reverse waypoints"
-        );
-    }
-    if let (Some(ep), Some(en), Some(&pl), Some(&nl)) = (end_p, end_n, p_pts.last(), n_pts.last()) {
-        ensure!(
-            !polyline::segments_intersect(pl, (ep.x_mm, ep.y_mm), nl, (en.x_mm, en.y_mm)),
-            "differential pair end fan-out traces would cross on the same layer; swap polarity via vias"
-        );
+        let p_cands = octilinear_fan_candidates((sp.x_mm, sp.y_mm), *p0, unit_vec(*p0, *p1));
+        let n_cands = octilinear_fan_candidates((sn.x_mm, sn.y_mm), *n0, unit_vec(*n0, *n1));
+        let (p_fan, n_fan) =
+            select_fan_pair(&p_cands, &n_cands, &p_pts, &n_pts, geom, FanEnd::Start)?;
+        prepend_fan(&mut p_pts, p_fan);
+        prepend_fan(&mut n_pts, n_fan);
     }
 
-    if let Some(sp) = start_p
-        && p_pts.first().copied() != Some((sp.x_mm, sp.y_mm))
+    if let (Some((ep, en)), [.., p_prev, pl], [.., n_prev, nl]) =
+        (end, p_pts.as_slice(), n_pts.as_slice())
     {
-        p_pts.insert(0, (sp.x_mm, sp.y_mm));
+        let p_cands = octilinear_fan_candidates((ep.x_mm, ep.y_mm), *pl, unit_vec(*pl, *p_prev));
+        let n_cands = octilinear_fan_candidates((en.x_mm, en.y_mm), *nl, unit_vec(*nl, *n_prev));
+        let (p_fan, n_fan) =
+            select_fan_pair(&p_cands, &n_cands, &p_pts, &n_pts, geom, FanEnd::End)?;
+        append_fan(&mut p_pts, p_fan);
+        append_fan(&mut n_pts, n_fan);
     }
-    if let Some(sn) = start_n
-        && n_pts.first().copied() != Some((sn.x_mm, sn.y_mm))
+
+    Ok((simplify_collinear(p_pts)?, simplify_collinear(n_pts)?))
+}
+
+struct FanCandidate {
+    /// Points ordered from pad to coupled endpoint (`target`).
+    points: Vec<(f64, f64)>,
+    /// Cosine of interior bend angle at `target` (`-1.0` = 180° collinear,
+    /// `-0.707` = 135°, `0.0` = 90°, `> 0.0` = acute). Lower is better.
+    target_dot: f64,
+}
+
+fn octilinear_fan_candidates(
+    pad: (f64, f64),
+    target: (f64, f64),
+    coupled_dir: (f64, f64),
+) -> Vec<FanCandidate> {
+    const EPS: f64 = 1e-6;
+    let pad = (geometry::round_mm(pad.0), geometry::round_mm(pad.1));
+    let dx = target.0 - pad.0;
+    let dy = target.1 - pad.1;
+    let adx = dx.abs();
+    let ady = dy.abs();
+    if adx <= EPS && ady <= EPS {
+        return vec![FanCandidate {
+            points: vec![target],
+            target_dot: -1.0,
+        }];
+    }
+    if adx <= EPS || ady <= EPS || (adx - ady).abs() <= EPS {
+        let dir = unit_vec(target, pad);
+        return vec![FanCandidate {
+            points: vec![pad, target],
+            target_dot: dot_product(dir, coupled_dir),
+        }];
+    }
+
+    let diag_len = adx.min(ady);
+    let diag = (dx.signum() * diag_len, dy.signum() * diag_len);
+    let axis = (dx - diag.0, dy - diag.1);
+    let elbow_diag_first = (
+        geometry::round_mm(pad.0 + diag.0),
+        geometry::round_mm(pad.1 + diag.1),
+    );
+    let elbow_axis_first = (
+        geometry::round_mm(pad.0 + axis.0),
+        geometry::round_mm(pad.1 + axis.1),
+    );
+
+    vec![
+        FanCandidate {
+            points: vec![pad, elbow_diag_first, target],
+            target_dot: dot_product(unit_vec(target, elbow_diag_first), coupled_dir),
+        },
+        FanCandidate {
+            points: vec![pad, elbow_axis_first, target],
+            target_dot: dot_product(unit_vec(target, elbow_axis_first), coupled_dir),
+        },
+    ]
+}
+
+fn select_fan_pair<'a>(
+    p_cands: &'a [FanCandidate],
+    n_cands: &'a [FanCandidate],
+    p_trace: &[Point2],
+    n_trace: &[Point2],
+    geom: DiffPairGeometry,
+    end: FanEnd,
+) -> Result<FanPair<'a>> {
+    // 1 nm tolerance matching `geometry::round_mm` precision.
+    const EPS: f64 = 1e-6;
+    let target_pitch = geom.pitch();
+    let mut best: Option<((f64, f64, f64), FanPair<'a>)> = None;
+    let mut best_short_clearance: Option<f64> = None;
+
+    for pc in p_cands {
+        let d_p_n = polylines_min_distance(&pc.points, n_trace);
+        if d_p_n == 0.0 {
+            continue;
+        }
+        for nc in n_cands {
+            let d_n_p = polylines_min_distance(&nc.points, p_trace);
+            if d_n_p == 0.0 {
+                continue;
+            }
+            let d_p_nc = polylines_min_distance(&pc.points, &nc.points);
+            if d_p_nc == 0.0 {
+                continue;
+            }
+            let min_dist = d_p_n.min(d_n_p).min(d_p_nc);
+            let edge_clearance = min_dist - geom.width_mm;
+            if edge_clearance <= EPS {
+                best_short_clearance = Some(
+                    best_short_clearance.map_or(edge_clearance, |prev| prev.max(edge_clearance)),
+                );
+                continue;
+            }
+            let raw_deficit = (target_pitch - min_dist).max(0.0);
+            let clearance_deficit = if raw_deficit <= EPS { 0.0 } else { raw_deficit };
+            let score = (
+                clearance_deficit,
+                pc.target_dot.max(nc.target_dot),
+                pc.target_dot + nc.target_dot,
+            );
+            let is_better = match best {
+                None => true,
+                Some((best_score, _)) => {
+                    score
+                        .0
+                        .total_cmp(&best_score.0)
+                        .then_with(|| score.1.total_cmp(&best_score.1))
+                        .then_with(|| score.2.total_cmp(&best_score.2))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if is_better {
+                best = Some((score, (pc.points.as_slice(), nc.points.as_slice())));
+            }
+        }
+    }
+
+    if let Some((_, pair)) = best {
+        return Ok(pair);
+    }
+    if let Some(clearance) = best_short_clearance {
+        bail!(
+            "{} (best edge clearance {:.4} mm <= 0 for width_mm={}); widen pad spacing, move waypoints, or reduce width_mm",
+            end.short_prefix(),
+            clearance,
+            geom.width_mm,
+        );
+    }
+    bail!("{}", end.cross_error())
+}
+
+fn prepend_fan(trace: &mut Vec<(f64, f64)>, fan: &[(f64, f64)]) {
+    if let Some((_, prefix)) = fan.split_last()
+        && !prefix.is_empty()
     {
-        n_pts.insert(0, (sn.x_mm, sn.y_mm));
+        trace.splice(0..0, prefix.iter().copied());
     }
-    if let Some(ep) = end_p
-        && p_pts.last().copied() != Some((ep.x_mm, ep.y_mm))
-    {
-        p_pts.push((ep.x_mm, ep.y_mm));
+}
+
+fn append_fan(trace: &mut Vec<(f64, f64)>, fan: &[(f64, f64)]) {
+    if let Some((_, prefix)) = fan.split_last() {
+        trace.extend(prefix.iter().rev().copied());
     }
-    if let Some(en) = end_n
-        && n_pts.last().copied() != Some((en.x_mm, en.y_mm))
-    {
-        n_pts.push((en.x_mm, en.y_mm));
+}
+
+fn polylines_min_distance(a: &[Point2], b: &[Point2]) -> f64 {
+    let mut min_dist = f64::INFINITY;
+    for &[a1, a2] in a.array_windows() {
+        for &[b1, b2] in b.array_windows() {
+            let d = polyline::segment_distance(a1, a2, b1, b2);
+            if d < min_dist {
+                min_dist = d;
+                if min_dist == 0.0 {
+                    return 0.0;
+                }
+            }
+        }
     }
-    Ok((p_pts, n_pts))
+    min_dist
+}
+
+fn simplify_collinear(points: Vec<(f64, f64)>) -> Result<Vec<(f64, f64)>> {
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for pt in points {
+        let rounded = (geometry::round_mm(pt.0), geometry::round_mm(pt.1));
+        let nm = geometry::vector2_mm(rounded.0, rounded.1)?;
+        if let Some(&last) = out.last()
+            && geometry::vector2_mm(last.0, last.1)? == nm
+        {
+            continue;
+        }
+        if let [.., a, b] = out.as_slice() {
+            let u1 = unit_vec(*a, *b);
+            let u2 = unit_vec(*b, rounded);
+            let cross = u1.0 * u2.1 - u1.1 * u2.0;
+            let dot = dot_product(u1, u2);
+            if cross.abs() < 1e-7 && dot > 0.0 {
+                if let Some(last_slot) = out.last_mut() {
+                    *last_slot = rounded;
+                }
+                continue;
+            }
+        }
+        out.push(rounded);
+    }
+    Ok(out)
+}
+
+fn unit_vec(from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = dx.hypot(dy);
+    if len <= 1e-12 {
+        (0.0, 0.0)
+    } else {
+        (dx / len, dy / len)
+    }
+}
+
+fn dot_product(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 * b.0 + a.1 * b.1).clamp(-1.0, 1.0)
 }
 
 #[cfg(test)]
@@ -513,69 +752,261 @@ mod tests {
         assert!(expand_track_segments(&dup_poly).is_err());
     }
 
+    fn assert_octilinear_and_obtuse(trace: &[(f64, f64)]) {
+        for &[a, b] in trace.array_windows() {
+            let angle_deg = (b.1 - a.1).atan2(b.0 - a.0).to_degrees().rem_euclid(180.0);
+            let rem45 = angle_deg.rem_euclid(45.0);
+            let dev = rem45.min(45.0 - rem45);
+            assert!(
+                dev < 0.05,
+                "expected octilinear segment between {a:?} and {b:?}, got {angle_deg}°"
+            );
+        }
+        for &[a, b, c] in trace.array_windows() {
+            let v1 = unit_vec(b, a);
+            let v2 = unit_vec(b, c);
+            let deg = dot_product(v1, v2).acos().to_degrees();
+            assert!(
+                deg >= 134.5,
+                "expected >= 135-degree bend at {b:?}, got {deg}°"
+            );
+        }
+    }
+
     #[test]
-    fn plan_diff_pair_chooses_uncrossed_polarity_and_rejects_opposite_end_swap() {
+    fn plan_diff_pair_routes_octilinear_fan_in_out_and_rejects_opposite_end_swap() {
         let center = [(2.0, 0.0), (10.0, 0.0)];
+        let geom_half_025 = DiffPairGeometry {
+            width_mm: 0.25,
+            gap_mm: 0.25,
+        };
         // Start P is on the +Y side (+1), N on the -Y side (-1); planner
-        // should assign P to +0.25 and N to -0.25 without crossing.
+        // should assign P to +0.25 and N to -0.25 with collinear 45°
+        // fan-in/out.
         let (p_pts, n_pts) = plan_diff_pair_polylines(
             &center,
             None,
-            0.25,
-            Some(PointMm {
-                x_mm: 0.0,
-                y_mm: 1.0,
-            }),
-            Some(PointMm {
-                x_mm: 0.0,
-                y_mm: -1.0,
-            }),
-            Some(PointMm {
-                x_mm: 12.0,
-                y_mm: 1.0,
-            }),
-            Some(PointMm {
-                x_mm: 12.0,
-                y_mm: -1.0,
-            }),
+            geom_half_025,
+            Some((
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: 1.0,
+                },
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: -1.0,
+                },
+            )),
+            Some((
+                PointMm {
+                    x_mm: 12.0,
+                    y_mm: 1.0,
+                },
+                PointMm {
+                    x_mm: 12.0,
+                    y_mm: -1.0,
+                },
+            )),
         )
         .expect("uncrossed diff pair");
-        assert_eq!(p_pts[1], (2.0, 0.25));
-        assert_eq!(n_pts[1], (2.0, -0.25));
+        assert_eq!(
+            p_pts,
+            vec![(0.0, 1.0), (0.75, 0.25), (11.25, 0.25), (12.0, 1.0)]
+        );
+        assert_eq!(
+            n_pts,
+            vec![(0.0, -1.0), (0.75, -0.25), (11.25, -0.25), (12.0, -1.0)]
+        );
+        assert_octilinear_and_obtuse(&p_pts);
+        assert_octilinear_and_obtuse(&n_pts);
+
+        // Tighter X breakout than Y spread (ady > adx): axis-first dogleg
+        // avoids a 90° corner at the coupled entry point.
+        let (tight_p, tight_n) = plan_diff_pair_polylines(
+            &[(2.0, 0.0), (10.0, 0.0)],
+            None,
+            geom_half_025,
+            Some((
+                PointMm {
+                    x_mm: 1.0,
+                    y_mm: 2.0,
+                },
+                PointMm {
+                    x_mm: 1.0,
+                    y_mm: -2.0,
+                },
+            )),
+            None,
+        )
+        .expect("tight octilinear fan-in");
+        assert_eq!(
+            tight_p,
+            vec![(1.0, 2.0), (1.0, 1.25), (2.0, 0.25), (10.0, 0.25)]
+        );
+        assert_eq!(
+            tight_n,
+            vec![(1.0, -2.0), (1.0, -1.25), (2.0, -0.25), (10.0, -0.25)]
+        );
+        assert_octilinear_and_obtuse(&tight_p);
+        assert_octilinear_and_obtuse(&tight_n);
+
+        // Laterally shifted pads where both axis-first segments would overlap
+        // on x=0 must pick a non-shorting octilinear candidate pair.
+        let (shift_p, shift_n) = plan_diff_pair_polylines(
+            &[(1.0, 1.75), (10.0, 1.75)],
+            None,
+            geom_half_025,
+            Some((
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: 0.25,
+                },
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: -0.25,
+                },
+            )),
+            None,
+        )
+        .expect("laterally shifted non-overlapping fan-in");
+        assert!(polylines_min_distance(&shift_p, &shift_n) > geom_half_025.width_mm);
 
         // Swapped polarity at the far end must fail closed rather than shorting
         // P and N on the same copper layer.
         let err = plan_diff_pair_polylines(
             &center,
             None,
-            0.25,
-            Some(PointMm {
-                x_mm: 0.0,
-                y_mm: 1.0,
-            }),
-            Some(PointMm {
-                x_mm: 0.0,
-                y_mm: -1.0,
-            }),
-            Some(PointMm {
-                x_mm: 12.0,
-                y_mm: -1.0,
-            }),
-            Some(PointMm {
-                x_mm: 12.0,
-                y_mm: 1.0,
-            }),
+            geom_half_025,
+            Some((
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: 1.0,
+                },
+                PointMm {
+                    x_mm: 0.0,
+                    y_mm: -1.0,
+                },
+            )),
+            Some((
+                PointMm {
+                    x_mm: 12.0,
+                    y_mm: -1.0,
+                },
+                PointMm {
+                    x_mm: 12.0,
+                    y_mm: 1.0,
+                },
+            )),
         )
         .expect_err("crossing fan-out must be rejected");
         assert!(err.to_string().contains("cross"));
     }
 
     #[test]
+    fn plan_diff_pair_avoids_copper_shorts_and_fails_closed_when_breakout_cannot_clear() {
+        // Parallel 45° fan-in from same-side-offset pads (0.40 mm vertical
+        // pitch) narrows perpendicularly to 0.40 / sqrt(2) = 0.2828 mm, which
+        // shorts 0.30 mm wide traces (-0.0172 mm edge clearance). The planner
+        // must stagger one dogleg to preserve the full 0.10 mm gap.
+        let tight_geom = DiffPairGeometry {
+            width_mm: 0.30,
+            gap_mm: 0.10,
+        };
+        let (p_pts, n_pts) = plan_diff_pair_polylines(
+            &[(22.0, 20.0), (30.0, 20.0)],
+            None,
+            tight_geom,
+            Some((
+                PointMm {
+                    x_mm: 20.0,
+                    y_mm: 20.7,
+                },
+                PointMm {
+                    x_mm: 20.0,
+                    y_mm: 20.3,
+                },
+            )),
+            None,
+        )
+        .expect("staggered dogleg avoids copper short");
+        assert_eq!(
+            p_pts,
+            vec![(20.0, 20.7), (21.5, 20.7), (22.0, 20.2), (30.0, 20.2)]
+        );
+        assert_eq!(n_pts, vec![(20.0, 20.3), (20.5, 19.8), (30.0, 19.8)]);
+        assert_octilinear_and_obtuse(&p_pts);
+        assert_octilinear_and_obtuse(&n_pts);
+        assert!(
+            polylines_min_distance(&p_pts, &n_pts) >= tight_geom.pitch() - 1e-6,
+            "expected full coupled pitch clearance"
+        );
+
+        // Even when narrower traces (0.25 mm width, 0.15 mm gap) would not
+        // strictly short along parallel 45° diagonals (0.0328 mm edge gap),
+        // clearance-first scoring still chooses the staggered pair with full
+        // 0.15 mm clearance.
+        let gap_geom = DiffPairGeometry {
+            width_mm: 0.25,
+            gap_mm: 0.15,
+        };
+        let (gp_pts, gn_pts) = plan_diff_pair_polylines(
+            &[(22.0, 20.0), (30.0, 20.0)],
+            None,
+            gap_geom,
+            Some((
+                PointMm {
+                    x_mm: 20.0,
+                    y_mm: 20.7,
+                },
+                PointMm {
+                    x_mm: 20.0,
+                    y_mm: 20.3,
+                },
+            )),
+            None,
+        )
+        .expect("staggered dogleg preserves requested gap_mm");
+        assert!(polylines_min_distance(&gp_pts, &gn_pts) >= gap_geom.pitch() - 1e-6);
+
+        // When pads leave no room to stagger (exact 45° breakout, dx = 0.5,
+        // dy = -0.5), the only candidate pair shorts 0.30 mm copper and must
+        // fail closed instead of emitting shorted tracks.
+        let short_err = plan_diff_pair_polylines(
+            &[(22.0, 20.0), (30.0, 20.0)],
+            None,
+            tight_geom,
+            Some((
+                PointMm {
+                    x_mm: 21.5,
+                    y_mm: 20.7,
+                },
+                PointMm {
+                    x_mm: 21.5,
+                    y_mm: 20.3,
+                },
+            )),
+            None,
+        )
+        .expect_err("unavoidable copper short must fail closed");
+        assert!(
+            short_err.to_string().contains("short"),
+            "unexpected error: {short_err}"
+        );
+    }
+
+    #[test]
     fn plan_diff_pair_miters_right_angle_centerline_into_parallel_135_degree_tracks() {
         let center = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)];
-        let (p_pts, n_pts) =
-            plan_diff_pair_polylines(&center, Some(2.0), 0.25, None, None, None, None)
-                .expect("mitered diff pair");
+        let geom_025 = DiffPairGeometry {
+            width_mm: 0.25,
+            gap_mm: 0.25,
+        };
+        let geom_0225 = DiffPairGeometry {
+            width_mm: 0.25,
+            gap_mm: 0.20,
+        };
+        let (p_pts, n_pts) = plan_diff_pair_polylines(&center, Some(2.0), geom_025, None, None)
+            .expect("mitered diff pair");
         assert_eq!(p_pts.len(), 4);
         assert_eq!(n_pts.len(), 4);
         for trace in [&p_pts, &n_pts] {
@@ -590,26 +1021,19 @@ mod tests {
                 );
             }
         }
-        assert!(
-            plan_diff_pair_polylines(&center, Some(-0.5), 0.25, None, None, None, None).is_err()
-        );
+        assert!(plan_diff_pair_polylines(&center, Some(-0.5), geom_025, None, None).is_err());
         // A miter too small for the pair's half-pitch would invert the inner
         // diagonal and must fail closed.
-        assert!(
-            plan_diff_pair_polylines(&center, Some(0.1), 0.225, None, None, None, None).is_err()
-        );
+        assert!(plan_diff_pair_polylines(&center, Some(0.1), geom_0225, None, None).is_err());
         // A tight U-turn whose mitered bridge collapses under inward offset
         // must also fail closed.
         let tight_u = [(0.0, 0.0), (5.0, 0.0), (5.0, 0.6), (0.0, 0.6)];
-        assert!(
-            plan_diff_pair_polylines(&tight_u, Some(2.0), 0.225, None, None, None, None).is_err()
-        );
+        assert!(plan_diff_pair_polylines(&tight_u, Some(2.0), geom_0225, None, None).is_err());
         // A small mitered Z-jog merges its collinear 45-degree diagonal cleanly
         // into 3 segments per trace without false inversion failure.
         let small_z = [(0.0, 0.0), (5.0, 0.0), (5.0, 0.12), (10.0, 0.12)];
-        let (z_p, z_n) =
-            plan_diff_pair_polylines(&small_z, Some(1.0), 0.225, None, None, None, None)
-                .expect("small mitered z-jog diff pair");
+        let (z_p, z_n) = plan_diff_pair_polylines(&small_z, Some(1.0), geom_0225, None, None)
+            .expect("small mitered z-jog diff pair");
         assert_eq!(z_p.len(), 4);
         assert_eq!(z_n.len(), 4);
     }

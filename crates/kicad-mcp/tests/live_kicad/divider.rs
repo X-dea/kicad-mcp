@@ -13,9 +13,16 @@ use super::{LiveMcpClient, kicad_cli, normalize_js_numbers};
 #[ignore = "requires local KiCad installation with standard symbol & footprint libraries"]
 async fn end_to_end_schematic_to_pcb_route_verify_drc_and_export() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let agent_dir = tmp.path().join("agent");
+    // TODO: Remove this canonicalize workaround once upstream KiCad fixes the
+    // headless `api-server` dangling `PROJECT*` crash (seen in 11.0.0-rc1):
+    // opening the schematic via an un-canonicalized symlink path (e.g. macOS
+    // `/var/...`) and the PCB via `../divider/...` (resolved through cwd to
+    // `/private/var/...`) leaves `_eeschema.kiface` with a freed `PROJECT*`
+    // that SIGSEGVs in `PackProject` on `list_documents`.
+    let root = dunce::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let agent_dir = root.join("agent");
     fs::create_dir(&agent_dir).expect("create working directory");
-    let project_dir = tmp.path().join("divider");
+    let project_dir = root.join("divider");
 
     let args = vec![
         "--headless".into(),
@@ -133,7 +140,18 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
             json!({ "handle": sch_handle, "sheet_path": "/" }),
         )
         .await;
-    assert!(root_sheet["handle"].as_str().is_some());
+    let sheet_handle = root_sheet["handle"]
+        .as_str()
+        .expect("sheet handle")
+        .to_owned();
+    assert_eq!(root_sheet["sheet_view"], json!(true));
+    assert_eq!(root_sheet["parent_handle"], json!(sch_handle));
+    let closed_sheet = client
+        .call_ok("close_document", json!({ "handle": sheet_handle }))
+        .await;
+    assert_eq!(closed_sheet["document_closed"], json!(false));
+    assert_eq!(closed_sheet["sheet_view_only"], json!(true));
+    assert_eq!(closed_sheet["parent_handle"], json!(sch_handle));
 
     // Inspect exact pin coordinates and wire R1.2 -> R2.1 plus net labels.
     let pins = client
