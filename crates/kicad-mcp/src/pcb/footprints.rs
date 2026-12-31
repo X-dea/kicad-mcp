@@ -142,10 +142,8 @@ impl Session {
         Ok(Value::Array(pads))
     }
 
-    /// Places one or more footprints from loaded libraries onto the PCB
-    /// atomically (deleting already-placed footprints on error; KiCad's
-    /// `PlaceFootprintFromLibrary` commits directly to the board so cleanup
-    /// uses `DeleteItems`).
+    /// Places library footprints on the PCB. KiCad commits each footprint
+    /// directly, so batch failures use [`Self::rollback_placed_items`].
     pub(crate) fn pcb_place_footprints(
         &mut self,
         handle: &str,

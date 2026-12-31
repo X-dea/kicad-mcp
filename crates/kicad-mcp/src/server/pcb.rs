@@ -33,7 +33,7 @@ struct SetLayersParams {
 struct PlaceFootprintsParams {
     /// Active PCB handle.
     handle: String,
-    /// Footprints to place atomically (rolled back on error).
+    /// Library footprints to place.
     footprints: Vec<PlaceFootprintSpec>,
     /// Include transformed board pad coordinates (default `true`).
     #[serde(default = "default_true")]
@@ -185,7 +185,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place one or more library footprints onto BL_F_Cu or BL_B_Cu atomically (rolls back on error), with optional reference, value, and attributes (e.g. `not_in_schematic`). Returns summaries with transformed pads. Requires --allow-writes.",
+        description = "Batch-place library footprints on BL_F_Cu or BL_B_Cu. Returns summaries with transformed pads. Rollback is best effort and skipped when the write outcome is uncertain. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

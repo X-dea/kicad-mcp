@@ -39,7 +39,7 @@ struct NetlistParams {
 struct PlaceSymbolsParams {
     /// Active schematic handle.
     handle: String,
-    /// Symbols to place atomically (rolled back on error).
+    /// Library symbols to place.
     symbols: Vec<PlaceSymbolSpec>,
     /// Include transformed pin coordinates (default `true`).
     #[serde(default = "default_true")]
@@ -156,7 +156,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place one or more library symbols atomically (prefer 1.27 mm grid), with optional fields/orientation/mirroring. Returns summaries with exact pin coords. Requires --allow-writes.",
+        description = "Batch-place library symbols (prefer 1.27 mm grid). Returns summaries with exact pin coordinates. Rollback is best effort and skipped when the write outcome is uncertain. Requires --allow-writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

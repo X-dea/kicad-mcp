@@ -144,8 +144,7 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
         "scoped search should match D in each entry name: {scoped_d}"
     );
 
-    // 3. Create schematic (auto-inferring kind from `.kicad_sch`) and verify
-    //    atomic rollback on sch_place_symbols.
+    // 3. Verify cleanup when a library symbol is missing.
     let sch = client
         .call_ok(
             "open_document",
@@ -176,7 +175,7 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
     assert_eq!(
         after_rollback["symbol_count"],
         json!(0),
-        "failed sch_place_symbols must roll back partial placements"
+        "the first symbol should be removed when the second library symbol is missing"
     );
 
     // Duplicate annotated (reference, unit) in one batch must fail closed

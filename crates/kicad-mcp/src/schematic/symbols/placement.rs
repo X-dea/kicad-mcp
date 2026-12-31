@@ -64,10 +64,9 @@ pub(crate) struct PlaceSymbolSpec {
 impl Session {
     /// Places one or more library symbols onto the schematic sheet.
     ///
-    /// Validates every specification before mutating the schematic, applies
-    /// any `value`/`footprint`/`datasheet`/`description`/mirror/field overrides
-    /// in one batched `UpdateItems` call, and deletes already-placed symbols
-    /// if a later step fails.
+    /// Validates all specifications before placement and applies field and
+    /// mirror overrides in one `UpdateItems` call. Batch failures use
+    /// [`Self::rollback_placed_items`].
     pub(crate) fn sch_place_symbols(
         &mut self,
         handle: &str,

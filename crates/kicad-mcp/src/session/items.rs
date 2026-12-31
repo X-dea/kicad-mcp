@@ -174,8 +174,8 @@ impl Session {
         Ok(json!({ "deleted": unique_ids }))
     }
 
-    /// Deletes `placed_ids` after a partial batch placement fails, unless the
-    /// failure left the IPC connection dropped or the write outcome uncertain.
+    /// Attempts to delete known placements after a batch failure, skipping
+    /// cleanup when the IPC write outcome is uncertain.
     pub(crate) fn rollback_placed_items(
         &mut self,
         doc: &DocumentSpecifier,
