@@ -108,6 +108,12 @@ impl Client {
         self.timeout
     }
 
+    /// Reports whether this client owns a private headless
+    /// `kicad-cli api-server` subprocess.
+    pub fn is_headless(&self) -> bool {
+        self.server.is_some()
+    }
+
     /// Checks whether a private headless `kicad-cli api-server` owned by this
     /// client has already exited, returning a diagnostic description if so.
     ///

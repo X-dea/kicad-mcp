@@ -28,7 +28,6 @@ async fn end_to_end_schematic_to_pcb_route_verify_drc_and_export() {
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
         "--allow-raw".into(),
     ];
     LiveMcpClient::run(&agent_dir, &args, move |client| {

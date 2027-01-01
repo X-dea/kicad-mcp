@@ -9,8 +9,9 @@
 //!   silkscreen.
 //!
 //! This server operates strictly over local stdio: it does not listen on HTTP
-//! or TCP sockets, defaults to read-only mode unless `--allow-writes` is
-//! passed, and never automatically retries a failed or timed-out IPC mutation.
+//! or TCP sockets, supports `--read-only` to disable mutating tools (and keeps
+//! raw IPC opt-in via `--allow-raw`), and never automatically retries a failed
+//! or timed-out IPC mutation.
 
 mod config;
 mod coordinates;

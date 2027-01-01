@@ -27,15 +27,29 @@ struct StdioMcpClient {
 
 impl StdioMcpClient {
     async fn spawn(working_dir: &Path, extra_args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kicad-mcp"))
-            .args(extra_args)
+        Self::spawn_with_env(working_dir, extra_args, &[]).await
+    }
+
+    async fn spawn_with_env(
+        working_dir: &Path,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kicad-mcp"));
+        cmd.args(extra_args)
             .current_dir(working_dir)
+            .env_remove("KICAD_MCP_HEADLESS")
+            .env_remove("KICAD_MCP_READ_ONLY")
+            .env_remove("KICAD_MCP_CLI")
+            .env_remove("KICAD_API_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn kicad-mcp binary");
+            .kill_on_drop(true);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn kicad-mcp binary");
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("child stdout"));
         Self {
@@ -146,7 +160,7 @@ fn tool_payload(reply: &Value) -> Value {
 async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // 1. Default read-only mode hides raw_ipc/api_messages/api_schema and
+    // 1. Default mode allows writes, hides raw_ipc/api_messages/api_schema, and
     //    strips schema boilerplate.
     let mut client = StdioMcpClient::spawn(dir.path(), &[]).await;
 
@@ -284,19 +298,23 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
         json!(false)
     );
 
-    // Default read-only mode refuses writes.
-    let denied_create = client
+    // Default mode permits write validation rather than rejecting at the write
+    // gate (e.g. creating a document over an existing file hits overwrite
+    // protection rather than "writes disabled").
+    let existing = dir.path().join("existing.kicad_sch");
+    std::fs::write(&existing, "(kicad_sch)").expect("write fixture");
+    let overwrite_err = client
         .call_tool(
             "open_document",
-            json!({ "path": "denied.kicad_sch", "create": true }),
+            json!({ "path": "existing.kicad_sch", "create": true }),
         )
         .await;
-    assert_eq!(denied_create["result"]["isError"], json!(true));
+    assert_eq!(overwrite_err["result"]["isError"], json!(true));
     assert!(
-        denied_create["result"]["content"][0]["text"]
+        overwrite_err["result"]["content"][0]["text"]
             .as_str()
             .expect("error text")
-            .contains("writes disabled")
+            .contains("overwrite")
     );
 
     // Out-of-range library_search limit and invalid pagination/nickname flags
@@ -571,10 +589,41 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
 
     client.close().await;
 
-    // 2. Enabling --allow-writes --allow-raw registers raw_ipc, api_messages,
-    //    and api_schema.
-    let mut raw_client =
-        StdioMcpClient::spawn(dir.path(), &["--allow-writes", "--allow-raw"]).await;
+    // 2. --read-only refuses mutating operations fail-closed.
+    let mut ro_client = StdioMcpClient::spawn(dir.path(), &["--read-only"]).await;
+    ro_client.initialize().await;
+    let denied_create = ro_client
+        .call_tool(
+            "open_document",
+            json!({ "path": "denied.kicad_sch", "create": true }),
+        )
+        .await;
+    assert_eq!(denied_create["result"]["isError"], json!(true));
+    assert!(
+        denied_create["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("writes disabled")
+    );
+    ro_client.close().await;
+
+    // 3. Combining --read-only and --allow-raw fails CLI startup.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_kicad-mcp"))
+        .args(["--read-only", "--allow-raw"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .expect("run kicad-mcp with conflicting flags");
+    assert!(
+        !conflict.success(),
+        "--read-only and --allow-raw must fail closed"
+    );
+
+    // 4. Enabling --allow-raw registers raw_ipc, api_messages, and api_schema.
+    let mut raw_client = StdioMcpClient::spawn(dir.path(), &["--allow-raw"]).await;
     raw_client.initialize().await;
 
     let raw_list = raw_client.send_request("tools/list", json!({})).await;
@@ -582,7 +631,7 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
     assert_eq!(
         raw_tools.len(),
         48,
-        "expected 48 MCP tools with --allow-writes --allow-raw"
+        "expected 48 MCP tools with --allow-raw"
     );
 
     let raw_by_name: std::collections::HashMap<&str, &Value> = raw_tools
@@ -646,4 +695,94 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
     assert_eq!(empty, json!(["google.protobuf.Empty"]));
 
     raw_client.close().await;
+}
+
+#[tokio::test]
+async fn boolean_env_vars_accept_numeric_values_and_false_does_not_conflict() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. KICAD_MCP_READ_ONLY=1 enables read-only mode.
+    let mut ro_env =
+        StdioMcpClient::spawn_with_env(dir.path(), &[], &[("KICAD_MCP_READ_ONLY", "1")]).await;
+    ro_env.initialize().await;
+    let denied = ro_env
+        .call_tool(
+            "open_document",
+            json!({ "path": "denied.kicad_sch", "create": true }),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], json!(true));
+    assert!(
+        denied["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("writes disabled")
+    );
+    ro_env.close().await;
+
+    // 2. KICAD_MCP_READ_ONLY=false / 0 does not conflict with --allow-raw.
+    for falsy in ["false", "0"] {
+        let mut raw_env = StdioMcpClient::spawn_with_env(
+            dir.path(),
+            &["--allow-raw"],
+            &[("KICAD_MCP_READ_ONLY", falsy)],
+        )
+        .await;
+        raw_env.initialize().await;
+        let list = raw_env.send_request("tools/list", json!({})).await;
+        let tools = list["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(
+            tools.len(),
+            48,
+            "KICAD_MCP_READ_ONLY={falsy} with --allow-raw should register 48 tools"
+        );
+        raw_env.close().await;
+    }
+
+    // 3. KICAD_MCP_HEADLESS=1 starts cleanly; KICAD_MCP_HEADLESS=false / 0 does
+    //    not conflict with --socket.
+    let mut headless_env =
+        StdioMcpClient::spawn_with_env(dir.path(), &[], &[("KICAD_MCP_HEADLESS", "1")]).await;
+    headless_env.initialize().await;
+    headless_env.close().await;
+
+    for falsy in ["false", "0"] {
+        let mut socket_env = StdioMcpClient::spawn_with_env(
+            dir.path(),
+            &["--socket", "ipc:///tmp/kicad/api.sock"],
+            &[("KICAD_MCP_HEADLESS", falsy)],
+        )
+        .await;
+        socket_env.initialize().await;
+        socket_env.close().await;
+    }
+
+    // 4. Active env conflicts and invalid boolean env values still fail closed.
+    for (args, env_pair) in [
+        (&["--allow-raw"][..], ("KICAD_MCP_READ_ONLY", "1")),
+        (&["--allow-raw"][..], ("KICAD_MCP_READ_ONLY", "true")),
+        (
+            &["--socket", "ipc:///tmp/kicad/api.sock"][..],
+            ("KICAD_MCP_HEADLESS", "1"),
+        ),
+        (&[][..], ("KICAD_MCP_READ_ONLY", "invalid")),
+        (&[][..], ("KICAD_MCP_HEADLESS", "invalid")),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_kicad-mcp"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("KICAD_MCP_HEADLESS")
+            .env_remove("KICAD_MCP_READ_ONLY")
+            .env(env_pair.0, env_pair.1)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("spawn kicad-mcp for fail-closed env check");
+        assert!(
+            !status.success(),
+            "expected failure for args={args:?} env={env_pair:?}"
+        );
+    }
 }

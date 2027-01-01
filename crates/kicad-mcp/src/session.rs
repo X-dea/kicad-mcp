@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -64,6 +64,46 @@ impl DocumentKind {
     }
 }
 
+/// Configured connection policy derived from [`Config`] and environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionPolicy {
+    /// Probe the default GUI socket first; fall back to a private headless
+    /// `kicad-cli api-server` when no GUI is listening.
+    Auto,
+    /// Attach strictly to an explicit GUI socket (`--socket` or
+    /// `KICAD_API_SOCKET`).
+    AttachOnly,
+    /// Launch strictly a private headless `kicad-cli api-server`
+    /// (`--headless`).
+    HeadlessOnly,
+}
+
+impl ConnectionPolicy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::AttachOnly => "attach",
+            Self::HeadlessOnly => "headless",
+        }
+    }
+}
+
+/// Active KiCad backend mode once resolved for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMode {
+    Attach,
+    Headless,
+}
+
+impl ActiveMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attach => "attach",
+            Self::Headless => "headless",
+        }
+    }
+}
+
 /// Stateful KiCad session backing [`crate::KicadMcpServer`].
 ///
 /// Every IPC call is serialized by the server's mutex around [`Session`].
@@ -71,6 +111,9 @@ impl DocumentKind {
 /// `api_schema`) work without a running KiCad process.
 pub struct Session {
     config: Config,
+    policy: ConnectionPolicy,
+    active_mode: Option<ActiveMode>,
+    fallback_reason: Option<String>,
     client: Option<Client>,
     libraries_loaded: bool,
     documents: BTreeMap<String, DocumentSpecifier>,
@@ -78,14 +121,25 @@ pub struct Session {
 }
 
 impl Session {
+    /// Reports whether the active session runs against a private headless
+    /// `kicad-cli api-server`.
+    pub(crate) fn is_headless(&self) -> bool {
+        matches!(self.active_mode, Some(ActiveMode::Headless))
+    }
+
     /// Reports whether headless libraries are loaded in this session, or
     /// `None` in attach mode where the GUI manages libraries independently.
     pub(crate) fn libraries_loaded(&self) -> Option<bool> {
-        self.config.headless.then_some(self.libraries_loaded)
+        self.is_headless().then_some(self.libraries_loaded)
     }
 
     /// Constructs a new session from validated [`Config`].
     pub fn new(config: Config) -> Result<Self> {
+        let has_socket_env = env::var_os("KICAD_API_SOCKET").is_some_and(|v| !v.is_empty());
+        Self::new_with_socket_env(config, has_socket_env)
+    }
+
+    fn new_with_socket_env(config: Config, has_socket_env: bool) -> Result<Self> {
         ensure!(
             (1..=i32::MAX as u64).contains(&config.timeout_ms),
             "timeout_ms must be within 1..={}",
@@ -96,11 +150,28 @@ impl Session {
             "headless mode cannot be combined with an explicit socket"
         );
         ensure!(
-            !config.allow_raw || config.allow_writes,
-            "allow_raw requires allow_writes"
+            !config
+                .socket
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty()),
+            "socket must not be empty"
         );
+        ensure!(
+            !(config.allow_raw && config.read_only),
+            "allow_raw cannot be combined with read_only"
+        );
+        let (policy, active_mode) = if config.headless {
+            (ConnectionPolicy::HeadlessOnly, Some(ActiveMode::Headless))
+        } else if config.socket.is_some() || has_socket_env {
+            (ConnectionPolicy::AttachOnly, Some(ActiveMode::Attach))
+        } else {
+            (ConnectionPolicy::Auto, None)
+        };
         Ok(Self {
             config,
+            policy,
+            active_mode,
+            fallback_reason: None,
             client: None,
             libraries_loaded: false,
             documents: BTreeMap::new(),
@@ -113,9 +184,9 @@ impl Session {
         &self.config
     }
 
-    /// Connects to KiCad lazily (launching a private headless server or
-    /// attaching to an existing GUI socket) and verifies a supported KiCad
-    /// version.
+    /// Connects to KiCad lazily according to the configured connection policy
+    /// (auto-probing the default GUI socket with headless fallback, or forcing
+    /// attach/headless) and verifies a supported KiCad version.
     pub(crate) fn client(&mut self) -> Result<&mut Client> {
         if let Some(detail) = self.client.as_mut().and_then(Client::headless_exit_status) {
             let had_docs = !self.documents.is_empty();
@@ -126,24 +197,80 @@ impl Session {
                 );
             }
         }
-        if let Some(client) = self.client.as_mut() {
-            return Ok(client);
+        if self.client.is_none() {
+            let timeout = Duration::from_millis(self.config.timeout_ms);
+            let name = format!("kicad-mcp-{}", std::process::id());
+            let socket = self.config.socket.clone();
+            let cli = self.config.kicad_cli.clone();
+            let (client, version) = self.connect_with(
+                || {
+                    let mut c = Client::attach(socket.as_deref(), &name, timeout)?;
+                    let version = c.version()?;
+                    Ok((c, version))
+                },
+                || {
+                    let mut c = Client::launch(cli.as_deref(), &name, timeout)?;
+                    let version = c.version()?;
+                    Ok((c, version))
+                },
+            )?;
+            info!(
+                version = %version.full_version,
+                mode = self.active_mode.map_or("unknown", ActiveMode::as_str),
+                policy = self.policy.as_str(),
+                "connected to KiCad IPC server"
+            );
+            self.client = Some(client);
         }
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-        let name = format!("kicad-mcp-{}", std::process::id());
-        let mut client = if self.config.headless {
-            Client::launch(self.config.kicad_cli.as_deref(), &name, timeout)?
-        } else {
-            Client::attach(self.config.socket.as_deref(), &name, timeout)?
-        };
-        let version = client.version()?;
-        ensure_supported_version(&version)?;
-        info!(
-            version = %version.full_version,
-            headless = self.config.headless,
-            "connected to KiCad IPC server"
-        );
-        Ok(self.client.insert(client))
+        self.client
+            .as_mut()
+            .context("KiCad IPC client missing after connect")
+    }
+
+    fn connect_with<C, A, L>(&mut self, attach: A, launch: L) -> Result<(C, KiCadVersion)>
+    where
+        A: FnOnce() -> kicad_ipc_client::Result<(C, KiCadVersion)>,
+        L: FnOnce() -> kicad_ipc_client::Result<(C, KiCadVersion)>,
+    {
+        match (self.policy, self.active_mode) {
+            (ConnectionPolicy::HeadlessOnly, _) | (_, Some(ActiveMode::Headless)) => {
+                let (client, version) = launch()?;
+                ensure_supported_version(&version)?;
+                self.active_mode = Some(ActiveMode::Headless);
+                Ok((client, version))
+            }
+            (ConnectionPolicy::AttachOnly, _) | (_, Some(ActiveMode::Attach)) => {
+                let (client, version) = attach()?;
+                ensure_supported_version(&version)?;
+                self.active_mode = Some(ActiveMode::Attach);
+                Ok((client, version))
+            }
+            (ConnectionPolicy::Auto, None) => match attach() {
+                Ok((client, version)) => {
+                    ensure_supported_version(&version)?;
+                    self.active_mode = Some(ActiveMode::Attach);
+                    self.fallback_reason = None;
+                    Ok((client, version))
+                }
+                Err(ClientError::Connect(err)) => {
+                    let reason = ClientError::Connect(err).to_string();
+                    info!(
+                        reason = %reason,
+                        "KiCad GUI IPC socket unavailable; falling back to headless kicad-cli api-server"
+                    );
+                    let (client, version) = launch().with_context(|| {
+                        format!(
+                            "could not attach to a running KiCad GUI ({reason}) and failed to start headless fallback"
+                        )
+                    })?;
+                    ensure_supported_version(&version)?;
+                    self.active_mode = Some(ActiveMode::Headless);
+                    self.fallback_reason = Some(reason);
+                    Ok((client, version))
+                }
+                Err(err) => Err(err.into()),
+            },
+        }
     }
 
     /// Resets cached headless client state and invalidates open handles when
@@ -153,7 +280,7 @@ impl Session {
         let Err(err) = result else {
             return result;
         };
-        if !self.config.headless || (self.client.is_none() && self.documents.is_empty()) {
+        if !self.is_headless() || (self.client.is_none() && self.documents.is_empty()) {
             return Err(err);
         }
         let exited = self.client.as_mut().and_then(Client::headless_exit_status);
@@ -186,7 +313,8 @@ impl Session {
     }
 
     /// Connects, pings KiCad, enforces a supported KiCad version, and reports
-    /// version, protocol commit, permissions, and active document count.
+    /// version, protocol commit, active mode, connection policy, permissions,
+    /// and active document count.
     pub(crate) fn status(&mut self) -> Result<Value> {
         let version = {
             let client = self.client()?;
@@ -194,22 +322,30 @@ impl Session {
             client.version()?
         };
         let open_handles = self.documents.len();
-        Ok(json!({
+        let mode = self.active_mode.map(ActiveMode::as_str).unwrap_or("attach");
+        let mut out = json!({
             "server_version": format!(
                 "{}.{}.{} ({})",
                 version.major, version.minor, version.patch, version.full_version
             ),
             "proto_commit": proto::PROTO_COMMIT,
-            "mode": if self.config.headless { "headless" } else { "attach" },
-            "writes_enabled": self.config.allow_writes,
+            "mode": mode,
+            "connection_policy": self.policy.as_str(),
+            "writes_enabled": !self.config.read_only,
             "raw_enabled": self.config.allow_raw,
             "open_handles": open_handles,
             "libraries_loaded": self.libraries_loaded(),
-        }))
+        });
+        if let Some(reason) = &self.fallback_reason
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("fallback_reason".into(), Value::String(reason.clone()));
+        }
+        Ok(out)
     }
 
     /// Invokes a verified catalogued IPC command using strict protobuf JSON.
-    /// Requires both `--allow-writes` and `--allow-raw`.
+    /// Requires `--allow-raw` (and cannot be used with `--read-only`).
     pub(crate) fn raw_ipc(
         &mut self,
         request_type: &str,
@@ -225,8 +361,8 @@ impl Session {
     /// Opens an existing schematic/PCB document or creates a new one in memory.
     ///
     /// Infers `kind` from the `.kicad_sch` or `.kicad_pcb` extension when
-    /// omitted. Creation requires `--allow-writes` and refuses to overwrite an
-    /// existing file on disk.
+    /// omitted. Creation is disabled in `--read-only` mode and refuses to
+    /// overwrite an existing file on disk.
     pub(crate) fn open_document(
         &mut self,
         path: &str,
@@ -324,8 +460,8 @@ impl Session {
     /// sheet-scoped handles for the same document) without shifting other
     /// active handles. Passing a sheet-view handle created by
     /// `sch_select_sheet` only releases that view handle and leaves the
-    /// underlying schematic open. Closing a real document requires
-    /// `--allow-writes` when attached to a GUI.
+    /// underlying schematic open. Closing a real document is disabled in
+    /// `--read-only` mode when attached to a GUI.
     pub(crate) fn close_document(&mut self, handle: &str) -> Result<Value> {
         let doc = self.document(handle)?;
         if is_sheet_view(&doc) {
@@ -342,7 +478,7 @@ impl Session {
             }
             return Ok(out);
         }
-        if !self.config.headless {
+        if !self.is_headless() {
             self.write_gate()?;
         }
         let mut root_doc = doc;
@@ -390,21 +526,21 @@ impl Session {
             .map(|(h, _)| h.clone())
     }
 
-    /// Enforces `--allow-writes` (fail-closed).
+    /// Enforces `--read-only` (fail-closed when read-only mode is active).
     pub(crate) fn write_gate(&self) -> Result<()> {
         ensure!(
-            self.config.allow_writes,
-            "writes disabled: restart kicad-mcp with --allow-writes for trusted agents"
+            !self.config.read_only,
+            "writes disabled: kicad-mcp was started with --read-only"
         );
         Ok(())
     }
 
-    /// Enforces `--allow-raw` (which requires `--allow-writes`, enforced by
-    /// [`Session::new`]).
+    /// Enforces `--allow-raw` (which cannot be combined with `--read-only`,
+    /// enforced by [`Session::new`]).
     pub(crate) fn raw_gate(&self) -> Result<()> {
         ensure!(
             self.config.allow_raw,
-            "raw IPC disabled: restart kicad-mcp with both --allow-writes and --allow-raw"
+            "raw IPC disabled: restart kicad-mcp with --allow-raw (without --read-only)"
         );
         Ok(())
     }
@@ -585,8 +721,15 @@ mod tests {
         );
         assert!(
             Session::new(Config {
+                socket: Some("   ".into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Session::new(Config {
                 allow_raw: true,
-                allow_writes: false,
+                read_only: true,
                 ..Default::default()
             })
             .is_err()
@@ -632,19 +775,12 @@ mod tests {
     }
 
     #[test]
-    fn write_and_raw_gates_fail_closed_by_default() {
-        let mut session = Session::new(Config::default()).expect("create session");
-
-        assert!(session.write_gate().is_err());
-        assert!(session.raw_gate().is_err());
+    fn default_config_allows_writes_while_raw_and_read_only_gates_fail_closed() {
+        let mut default_session = Session::new(Config::default()).expect("create default session");
+        assert!(default_session.write_gate().is_ok());
+        assert!(default_session.raw_gate().is_err());
         assert!(
-            session
-                .open_document("new.kicad_sch", Some(DocumentKind::Schematic), true)
-                .is_err()
-        );
-        assert!(session.revert_document("1").is_err());
-        assert!(
-            session
+            default_session
                 .raw_ipc(
                     "kiapi.common.commands.Ping",
                     json!({}),
@@ -652,16 +788,26 @@ mod tests {
                 )
                 .is_err()
         );
+
+        let mut read_only = Session::new(Config {
+            read_only: true,
+            ..Default::default()
+        })
+        .expect("create read-only session");
+        assert!(read_only.write_gate().is_err());
+        assert!(read_only.raw_gate().is_err());
+        assert!(
+            read_only
+                .open_document("new.kicad_sch", Some(DocumentKind::Schematic), true)
+                .is_err()
+        );
+        assert!(read_only.revert_document("1").is_err());
     }
 
     #[test]
     fn open_document_rejects_bad_kind_extension_missing_and_overwrite() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut session = Session::new(Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create session");
+        let mut session = Session::new(Config::default()).expect("create session");
 
         assert!(session.open_document("x.txt", None, false).is_err());
         assert!(
@@ -876,7 +1022,11 @@ mod tests {
 
     #[test]
     fn close_document_on_sheet_view_releases_only_the_view_and_keeps_parent_open() {
-        let mut session = Session::new(Config::default()).expect("read-only attach session");
+        let mut session = Session::new(Config {
+            read_only: true,
+            ..Default::default()
+        })
+        .expect("read-only attach session");
         let project = proto::kiapi::common::types::ProjectSpecifier {
             name: "demo".into(),
             path: "/tmp/demo".into(),
@@ -912,7 +1062,7 @@ mod tests {
 
         let closed = session
             .close_document(&sheet_h)
-            .expect("closing sheet view must not require KiCad IPC or --allow-writes");
+            .expect("closing sheet view must not require KiCad IPC or write access");
         assert_eq!(
             closed,
             json!({
@@ -930,5 +1080,268 @@ mod tests {
         // on the write gate.
         assert!(session.close_document(&root_h).is_err());
         assert!(session.document(&root_h).is_ok());
+    }
+
+    fn kicad_version(major: u32, full: &str) -> KiCadVersion {
+        KiCadVersion {
+            major,
+            minor: 0,
+            patch: 0,
+            full_version: full.into(),
+        }
+    }
+
+    fn missing_socket_connect_error() -> ClientError {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = format!("ipc://{}", dir.path().join("absent.sock").display());
+        let err = Client::connect(&missing, "test", "", Duration::from_millis(50))
+            .expect_err("nonexistent endpoint must fail with Connect");
+        assert!(matches!(err, ClientError::Connect(_)));
+        err
+    }
+
+    #[test]
+    fn auto_policy_attaches_to_kicad_11_and_rejects_older_gui_without_fallback() {
+        let mut session =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        assert_eq!(session.policy, ConnectionPolicy::Auto);
+        assert_eq!(session.active_mode, None);
+
+        let mut launched = false;
+        let (backend, version) = session
+            .connect_with(
+                || Ok(("gui", kicad_version(11, "11.0.0"))),
+                || {
+                    launched = true;
+                    Ok(("headless", kicad_version(11, "11.0.0")))
+                },
+            )
+            .expect("attach to KiCad 11 GUI");
+        assert_eq!(backend, "gui");
+        assert_eq!(version.major, 11);
+        assert!(!launched);
+        assert_eq!(session.active_mode, Some(ActiveMode::Attach));
+        assert!(!session.is_headless());
+        assert_eq!(session.fallback_reason, None);
+        assert_eq!(session.libraries_loaded(), None);
+
+        // An older KiCad GUI that accepts connections fails closed without
+        // falling back to headless.
+        let mut older_session =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        let mut fallback_called = false;
+        let err = older_session
+            .connect_with(
+                || Ok(("gui-10", kicad_version(10, "10.0.0"))),
+                || {
+                    fallback_called = true;
+                    Ok(("headless-11", kicad_version(11, "11.0.0")))
+                },
+            )
+            .expect_err("KiCad 10 GUI must fail closed");
+        assert!(err.to_string().contains("KiCad 11+"), "got: {err}");
+        assert!(!fallback_called);
+        assert_eq!(older_session.active_mode, None);
+    }
+
+    #[test]
+    fn auto_policy_falls_back_to_headless_only_on_connect_error() {
+        let mut session =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        let (backend, version) = session
+            .connect_with(
+                || Err(missing_socket_connect_error()),
+                || Ok(("headless", kicad_version(11, "11.0.0"))),
+            )
+            .expect("fallback to headless");
+        assert_eq!(backend, "headless");
+        assert_eq!(version.major, 11);
+        assert_eq!(session.active_mode, Some(ActiveMode::Headless));
+        assert!(session.is_headless());
+        assert_eq!(session.libraries_loaded(), Some(false));
+        assert!(
+            session
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("KiCad connection failed"))
+        );
+
+        // If headless fallback also fails, surface both the GUI attach failure
+        // and the headless startup error, leaving mode unresolved.
+        let mut failing =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        let err = failing
+            .connect_with::<&str, _, _>(
+                || Err(missing_socket_connect_error()),
+                || Err(ClientError::Startup(std::io::Error::other("cli not found"))),
+            )
+            .expect_err("both attach and fallback failed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("could not attach to a running KiCad GUI"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("cli not found"), "got: {msg}");
+        assert_eq!(failing.active_mode, None);
+
+        // Non-connect errors from a listening GUI never fall back to headless.
+        let mut busy =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        let mut launched = false;
+        let err = busy
+            .connect_with(
+                || {
+                    Err(ClientError::Api {
+                        code: ApiStatusCode::AsBusy,
+                        message: "modal dialog open".into(),
+                    })
+                },
+                || {
+                    launched = true;
+                    Ok(("headless", kicad_version(11, "11.0.0")))
+                },
+            )
+            .expect_err("listening GUI API error must not fall back");
+        assert!(err.to_string().contains("modal dialog open"));
+        assert!(!launched);
+        assert_eq!(busy.active_mode, None);
+    }
+
+    #[test]
+    fn explicit_socket_env_and_headless_flags_disable_auto_fallback() {
+        // Explicit --socket forces attach-only.
+        let mut explicit_socket = Session::new_with_socket_env(
+            Config {
+                socket: Some("ipc:///tmp/kicad/api.sock".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("explicit socket session");
+        assert_eq!(explicit_socket.policy, ConnectionPolicy::AttachOnly);
+        let mut launched = false;
+        assert!(
+            explicit_socket
+                .connect_with(
+                    || Err(missing_socket_connect_error()),
+                    || {
+                        launched = true;
+                        Ok(("headless", kicad_version(11, "11.0.0")))
+                    },
+                )
+                .is_err()
+        );
+        assert!(!launched);
+
+        // KICAD_API_SOCKET forces attach-only.
+        let mut env_socket =
+            Session::new_with_socket_env(Config::default(), true).expect("env socket session");
+        assert_eq!(env_socket.policy, ConnectionPolicy::AttachOnly);
+        assert!(
+            env_socket
+                .connect_with(
+                    || Err(missing_socket_connect_error()),
+                    || {
+                        launched = true;
+                        Ok(("headless", kicad_version(11, "11.0.0")))
+                    },
+                )
+                .is_err()
+        );
+        assert!(!launched);
+
+        // --headless forces headless-only even when KICAD_API_SOCKET is set.
+        let mut explicit_headless = Session::new_with_socket_env(
+            Config {
+                headless: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("headless session");
+        assert_eq!(explicit_headless.policy, ConnectionPolicy::HeadlessOnly);
+        let mut attached = false;
+        let (backend, _) = explicit_headless
+            .connect_with(
+                || {
+                    attached = true;
+                    Ok(("gui", kicad_version(11, "11.0.0")))
+                },
+                || Ok(("headless", kicad_version(11, "11.0.0"))),
+            )
+            .expect("launch headless");
+        assert_eq!(backend, "headless");
+        assert!(!attached);
+    }
+
+    #[test]
+    fn auto_session_pins_resolved_mode_across_recovery_and_reconnects() {
+        let doc = DocumentSpecifier {
+            r#type: DocumentType::DoctypePcb as i32,
+            ..Default::default()
+        };
+
+        // Auto session that fell back to headless stays headless across crash
+        // recovery and never probes the GUI socket on reconnect.
+        let mut headless_auto =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        headless_auto
+            .connect_with(
+                || Err(missing_socket_connect_error()),
+                || Ok(("headless-1", kicad_version(11, "11.0.0"))),
+            )
+            .expect("initial fallback");
+        headless_auto.remember(doc.clone()).expect("remember doc");
+        headless_auto.libraries_loaded = true;
+
+        let recovered = headless_auto
+            .recover_headless_after_error(Err(missing_socket_connect_error().into()))
+            .expect_err("connect loss resets auto-headless session");
+        assert!(recovered.to_string().contains("open_document"));
+        assert!(headless_auto.document("1").is_err());
+        assert!(!headless_auto.libraries_loaded);
+
+        let mut probed_gui = false;
+        let (backend, _) = headless_auto
+            .connect_with(
+                || {
+                    probed_gui = true;
+                    Ok(("gui", kicad_version(11, "11.0.0")))
+                },
+                || Ok(("headless-2", kicad_version(11, "11.0.0"))),
+            )
+            .expect("reconnect headless");
+        assert_eq!(backend, "headless-2");
+        assert!(!probed_gui);
+
+        // Auto session that attached to GUI never falls back to headless on a
+        // later connection error and preserves open handles.
+        let mut attach_auto =
+            Session::new_with_socket_env(Config::default(), false).expect("auto session");
+        attach_auto
+            .connect_with(
+                || Ok(("gui", kicad_version(11, "11.0.0"))),
+                || Ok(("headless", kicad_version(11, "11.0.0"))),
+            )
+            .expect("initial attach");
+        attach_auto.remember(doc).expect("remember doc");
+        let _ = attach_auto
+            .recover_headless_after_error(Err(missing_socket_connect_error().into()))
+            .expect_err("attach error propagated");
+        assert!(attach_auto.document("1").is_ok());
+
+        let mut launched_fallback = false;
+        assert!(
+            attach_auto
+                .connect_with(
+                    || Err(missing_socket_connect_error()),
+                    || {
+                        launched_fallback = true;
+                        Ok(("headless", kicad_version(11, "11.0.0")))
+                    },
+                )
+                .is_err()
+        );
+        assert!(!launched_fallback);
     }
 }

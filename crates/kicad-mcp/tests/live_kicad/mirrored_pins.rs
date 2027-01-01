@@ -15,7 +15,6 @@ async fn repeated_netlist_export_connects_the_reported_pins_of_mirrored_rotated_
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     LiveMcpClient::run(tmp.path(), &args, move |client| {
         verify_mirrored_pins(client, xml)

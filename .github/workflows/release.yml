@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  prepare:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve and validate tag against Cargo.toml
+        id: meta
+        shell: python3 {0}
+        run: |
+          import os
+          import sys
+          import tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{version}"
+          if tag != expected:
+              sys.exit(
+                  f"Release tag '{tag}' does not match workspace version "
+                  f"'{version}' in Cargo.toml (expected '{expected}')."
+              )
+
+          prerelease = "true" if "-" in version else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"prerelease={prerelease}\n")
+
+  verify:
+    name: Format, Clippy, Docs, Package & Deny
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked
+      - name: rustdoc
+        run: cargo doc --workspace --no-deps --all-features --locked
+      - name: package check
+        run: cargo package --workspace --locked --no-verify
+      - name: cargo deny check
+        run: cargo deny --locked check
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bin_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_ext: .exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_ext: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: test
+        run: cargo test --workspace --all-features --locked
+      - name: build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kicad-mcp
+      - name: Stage release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/kicad-mcp"
+
+          reported="$("${bin}" --version)"
+          echo "Built binary: ${reported}"
+          case "${reported}" in
+            *"${VERSION}"*) ;;
+            *)
+              echo "Binary version '${reported}' does not contain expected '${VERSION}'" >&2
+              exit 1
+              ;;
+          esac
+
+          mkdir -p dist
+          cp "${bin}" "dist/kicad-mcp-${TARGET}"
+          chmod +x "dist/kicad-mcp-${TARGET}"
+      - name: Stage release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target/$env:TARGET/release/kicad-mcp.exe"
+
+          $reported = & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Built binary: $reported"
+          if ($reported -notmatch [regex]::Escape($env:VERSION)) {
+            throw "Binary version '$reported' does not contain expected '$env:VERSION'"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $bin "dist/kicad-mcp-$env:TARGET.exe"
+      - name: Upload release binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/kicad-mcp-${{ matrix.target }}${{ matrix.bin_ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Package kicad-skill.zip
+        shell: python3 {0}
+        run: |
+          import pathlib
+          import zipfile
+
+          root = pathlib.Path("skills")
+          skill_dir = root / "kicad"
+          out_path = pathlib.Path("dist/kicad-skill.zip")
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+
+          files = sorted(p for p in skill_dir.rglob("*") if p.is_file())
+          if not files:
+              raise SystemExit("No files found under skills/kicad")
+
+          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in files:
+                  zf.write(path, path.relative_to(root).as_posix())
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "${TAG}"
+            dist/kicad-mcp-x86_64-unknown-linux-gnu
+            dist/kicad-mcp-x86_64-pc-windows-msvc.exe
+            dist/kicad-mcp-aarch64-apple-darwin
+            dist/kicad-skill.zip
+            --repo "${REPO}"
+            --verify-tag
+            --title "${TAG}"
+            --generate-notes
+          )
+          if [ "${PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          gh "${args[@]}"

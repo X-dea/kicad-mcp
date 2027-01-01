@@ -1,6 +1,10 @@
 //! Lifecycle management for private headless `kicad-cli api-server` processes
 //! and cross-platform `kicad-cli` executable discovery.
 
+#[cfg(any(windows, target_os = "macos", test))]
+use std::env;
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::{
@@ -164,62 +168,107 @@ impl Drop for Headless {
 /// Discovers the default `kicad-cli` executable path for the current platform.
 ///
 /// On Windows, searches `Program Files\KiCad`, `%LOCALAPPDATA%\Programs\KiCad`,
-/// and `Program Files (x86)\KiCad` and selects the highest numeric version
-/// directory found.
-/// On macOS, checks standard `.app` bundle paths and Homebrew before falling
-/// back to `kicad-cli` on `PATH`.
+/// and `Program Files (x86)\KiCad` for KiCad 11+ installations (preferring
+/// higher versions, stable releases over prereleases of the same numeric
+/// version, and standard 64-bit install roots). When no KiCad 11+ installation
+/// is found there, checks `PATH` for `kicad-cli.exe` before falling back to an
+/// older standard installation or bare `kicad-cli`.
+///
+/// On macOS, checks standard `.app` bundle paths and Homebrew locations
+/// (`/opt/homebrew/bin` and `/usr/local/bin`) before falling back to
+/// `kicad-cli` on `PATH`.
+///
+/// On other platforms (such as Linux), resolves `kicad-cli` via `PATH`.
 pub fn default_cli_path() -> PathBuf {
     #[cfg(windows)]
     {
         let mut roots: Vec<(u8, PathBuf)> = Vec::new();
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
+        if let Some(pf) = env::var_os("ProgramFiles") {
             roots.push((2, PathBuf::from(pf).join("KiCad")));
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
             roots.push((1, PathBuf::from(local).join("Programs").join("KiCad")));
         }
-        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        if let Some(pf86) = env::var_os("ProgramFiles(x86)") {
             roots.push((0, PathBuf::from(pf86).join("KiCad")));
         }
-
-        let mut candidates = Vec::new();
-        for (priority, root) in roots {
-            let Ok(versions) = fs::read_dir(root) else {
-                continue;
-            };
-            for dir in versions.flatten() {
-                let name = dir.file_name();
-                let version = parse_version_prefix(&name.to_string_lossy());
-                let cli = dir.path().join("bin").join("kicad-cli.exe");
-                if !version.is_empty() && cli.is_file() {
-                    candidates.push((version, priority, cli));
+        discover_windows_cli(&roots, env::var_os("PATH").as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let mut candidates = vec![PathBuf::from(
+                "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+            )];
+            if let Some(home) = env::var_os("HOME") {
+                let home = PathBuf::from(home);
+                candidates.push(home.join("Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"));
+                candidates.push(PathBuf::from(
+                    "/Applications/KiCad.app/Contents/MacOS/kicad-cli",
+                ));
+                candidates.push(home.join("Applications/KiCad.app/Contents/MacOS/kicad-cli"));
+            } else {
+                candidates.push(PathBuf::from(
+                    "/Applications/KiCad.app/Contents/MacOS/kicad-cli",
+                ));
+            }
+            candidates.push(PathBuf::from("/opt/homebrew/bin/kicad-cli"));
+            candidates.push(PathBuf::from("/usr/local/bin/kicad-cli"));
+            for cli in candidates {
+                if cli.is_file() {
+                    return cli;
                 }
             }
         }
-        if let Some((_, _, cli)) = candidates.into_iter().max() {
-            return cli;
-        }
+        PathBuf::from("kicad-cli")
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut candidates = vec![
-            PathBuf::from("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"),
-            PathBuf::from("/Applications/KiCad.app/Contents/MacOS/kicad-cli"),
-            PathBuf::from("/opt/homebrew/bin/kicad-cli"),
-        ];
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.insert(
-                1,
-                PathBuf::from(home).join("Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"),
-            );
-        }
-        for cli in candidates {
+}
+
+#[cfg(any(windows, test))]
+const MIN_SUPPORTED_MAJOR: u32 = 11;
+
+#[cfg(any(windows, test))]
+fn discover_windows_cli(roots: &[(u8, PathBuf)], path_var: Option<&OsStr>) -> PathBuf {
+    let mut candidates = Vec::new();
+    for (priority, root) in roots {
+        let Ok(versions) = fs::read_dir(root) else {
+            continue;
+        };
+        for dir in versions.flatten() {
+            let name = dir.file_name();
+            let Some((version, is_stable, prerelease)) = parse_version_dir(&name.to_string_lossy())
+            else {
+                continue;
+            };
+            let cli = dir.path().join("bin").join("kicad-cli.exe");
             if cli.is_file() {
-                return cli;
+                candidates.push((version, is_stable, prerelease, *priority, cli));
             }
         }
     }
+    if let Some((_, _, _, _, cli)) = candidates
+        .iter()
+        .filter(|(version, ..)| version.first().copied().unwrap_or(0) >= MIN_SUPPORTED_MAJOR)
+        .max()
+    {
+        return cli.clone();
+    }
+    if let Some(cli) = path_var.and_then(|raw| find_executable_in_path(raw, "kicad-cli.exe")) {
+        return cli;
+    }
+    if let Some((_, _, _, _, cli)) = candidates.into_iter().max() {
+        return cli;
+    }
     PathBuf::from("kicad-cli")
+}
+
+#[cfg(any(windows, test))]
+fn find_executable_in_path(path_var: &OsStr, executable: &str) -> Option<PathBuf> {
+    env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(executable))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(windows)]
@@ -233,23 +282,90 @@ fn spawn_in_private_job(command: &mut Command) -> io::Result<Child> {
     )
 }
 
-#[cfg(windows)]
-fn parse_version_prefix(name: &str) -> Vec<u32> {
-    let prefix = name.split(['-', '_']).next().unwrap_or("");
-    prefix
+#[cfg(any(windows, test))]
+fn parse_version_dir(name: &str) -> Option<(Vec<u32>, bool, String)> {
+    let (prefix, suffix) = match name.split_once(['-', '_']) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (name, None),
+    };
+    let version = prefix
         .split('.')
         .map(str::parse::<u32>)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap_or_default()
+        .ok()?;
+    if version.is_empty() {
+        return None;
+    }
+    let is_stable = suffix.is_none();
+    let prerelease = suffix.unwrap_or("").to_ascii_lowercase();
+    Some((version, is_stable, prerelease))
 }
 
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
-    use std::{env, os::windows::fs::OpenOptionsExt, process};
+    use std::{os::windows::fs::OpenOptionsExt, process};
 
-    #[cfg(windows)]
     use super::*;
+
+    fn create_fake_cli(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fake cli parent");
+        }
+        File::create(path).expect("create fake cli binary");
+    }
+
+    #[test]
+    fn windows_cli_discovery_prefers_stable_over_prerelease_and_higher_versions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pf = dir.path().join("ProgramFiles").join("KiCad");
+        let local = dir
+            .path()
+            .join("LocalAppData")
+            .join("Programs")
+            .join("KiCad");
+
+        let rc1 = pf.join("11.0-rc1").join("bin").join("kicad-cli.exe");
+        let rc2 = local.join("11.0-rc2").join("bin").join("kicad-cli.exe");
+        let stable_local = local.join("11.0").join("bin").join("kicad-cli.exe");
+        let stable_pf = pf.join("11.0").join("bin").join("kicad-cli.exe");
+        let older = pf.join("10.0").join("bin").join("kicad-cli.exe");
+
+        create_fake_cli(&older);
+        create_fake_cli(&rc1);
+        let roots = vec![(2, pf.clone()), (1, local.clone())];
+        assert_eq!(discover_windows_cli(&roots, None), rc1);
+
+        create_fake_cli(&rc2);
+        assert_eq!(discover_windows_cli(&roots, None), rc2);
+
+        create_fake_cli(&stable_local);
+        assert_eq!(discover_windows_cli(&roots, None), stable_local);
+
+        create_fake_cli(&stable_pf);
+        assert_eq!(discover_windows_cli(&roots, None), stable_pf);
+    }
+
+    #[test]
+    fn windows_cli_discovery_checks_path_before_unsupported_standard_installs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pf = dir.path().join("ProgramFiles").join("KiCad");
+        let custom_bin = dir.path().join("custom").join("bin");
+
+        let kicad_10 = pf.join("10.0").join("bin").join("kicad-cli.exe");
+        let path_cli = custom_bin.join("kicad-cli.exe");
+        create_fake_cli(&kicad_10);
+        create_fake_cli(&path_cli);
+
+        let roots = vec![(2, pf)];
+        let path_env = env::join_paths([&custom_bin]).expect("join PATH");
+        assert_eq!(discover_windows_cli(&roots, Some(&path_env)), path_cli);
+
+        // Without PATH, fall back to the legacy install so the version check
+        // reports a clear unsupported-version error instead of file-not-found.
+        assert_eq!(discover_windows_cli(&roots, None), kicad_10);
+        assert_eq!(discover_windows_cli(&[], None), PathBuf::from("kicad-cli"));
+    }
 
     #[cfg(windows)]
     #[test]

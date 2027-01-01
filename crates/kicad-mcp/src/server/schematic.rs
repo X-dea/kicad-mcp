@@ -156,7 +156,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place library symbols (prefer 1.27 mm grid). Returns summaries with exact pin coordinates. Rollback is best effort and skipped when the write outcome is uncertain. Requires --allow-writes.",
+        description = "Batch-place library symbols (prefer 1.27 mm grid). Returns summaries with exact pin coordinates. Rollback is best effort and skipped when the write outcome is uncertain.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -172,7 +172,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch move, rotate (0/90/180/270), mirror, or update fields and Reference/Value positions/angles/visibility on placed symbols. Requires --allow-writes.",
+        description = "Batch move, rotate (0/90/180/270), mirror, or update fields and Reference/Value positions/angles/visibility on placed symbols.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -188,7 +188,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Remap pin numbers, names, and optional electrical types on a placed symbol instance. Requires --allow-writes.",
+        description = "Remap pin numbers, names, and optional electrical types on a placed symbol instance.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -203,7 +203,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add electrical wire segments or polylines (`points_mm`) atomically; endpoints must match pin coordinates. Requires --allow-writes.",
+        description = "Add electrical wire segments or polylines (`points_mm`) atomically; endpoints must match pin coordinates.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -216,7 +216,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add local, global, or hierarchical net labels atomically. Requires --allow-writes.",
+        description = "Add local, global, or hierarchical net labels atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -229,7 +229,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add wire junction dots and/or no-connect (X) markers atomically. Requires --allow-writes.",
+        description = "Add wire junction dots and/or no-connect (X) markers atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -242,7 +242,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add free text annotations or headings onto the schematic sheet atomically. Requires --allow-writes.",
+        description = "Add free text annotations or headings onto the schematic sheet atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -266,7 +266,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Back-annotate the schematic from an open PCB in the same project (footprints, values, nets, references, unit/pin swaps). Requires --allow-writes.",
+        description = "Back-annotate the schematic from an open PCB in the same project (footprints, values, nets, references, unit/pin swaps).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -281,7 +281,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Export schematic relative to the project directory (not server cwd): svg (dir, all sheets), png (`.png` file = active sheet, otherwise dir = all sheets; optional `dpi`), pdf (file), bom (CSV file; optional `exclude_dnp`/`group_symbols`/`bom_preset`), netlist_xml (file), or netlist_sexpr (file). Save first with `save_document` for headless svg/png/pdf/bom. Requires --allow-writes.",
+        description = "Export schematic relative to the project directory (not server cwd): svg (dir, all sheets), png (`.png` file = active sheet, otherwise dir = all sheets; optional `dpi`), pdf (file), bom (CSV file; optional `exclude_dnp`/`group_symbols`/`bom_preset`), netlist_xml (file), or netlist_sexpr (file). Save first with `save_document` for headless svg/png/pdf/bom.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

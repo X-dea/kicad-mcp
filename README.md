@@ -23,9 +23,9 @@ exports), paired with native Rust PCB DFM geometry auditing.
 
 ## Install or Build
 
-Download a prebuilt archive from
-[GitHub Releases](https://github.com/X-dea/kicad-mcp/releases) (Linux x86-64,
-Windows x86-64, macOS Apple silicon and Intel), or build from source:
+Download a prebuilt binary from
+[GitHub Releases](https://github.com/X-dea/kicad-mcp/releases), or build from
+source:
 
 ```bash
 cargo build --release --locked -p kicad-mcp
@@ -37,61 +37,67 @@ The compiled executable is placed at `target/release/kicad-mcp`
 ## MCP Client Configuration
 
 `kicad-mcp` communicates strictly over local stdio (no HTTP/TCP listener) and
-starts in **read-only mode** by default.
+permits standard schematic/PCB read and write tools by default.
 
-- Pass `--allow-writes` to permit mutating schematic/PCB tools.
-- Pass `--allow-raw` alongside `--allow-writes` for trusted agents that need
-  direct protobuf JSON access via `raw_ipc`.
+- Pass `--read-only` (or set `KICAD_MCP_READ_ONLY=1`) to block all mutating,
+  saving, reverting, and export tools.
+- Pass `--allow-raw` for trusted agents that need direct protobuf JSON access
+  via `raw_ipc` (cannot be combined with `--read-only`).
 
-### Headless Mode (Recommended for Autonomous Agents)
+### Quick Start (Automatic Mode — Default)
 
-Spawns an isolated `kicad-cli api-server` per MCP session and tears it down
-automatically on exit.
+With no flags at all, `kicad-mcp` automatically probes the platform's default
+KiCad GUI IPC socket first:
 
-**macOS / Linux:**
+- If **KiCad 11+ GUI** is running with the IPC API enabled (**Preferences →
+  Plugins → Enable KiCad API**), it attaches to the live GUI.
+- If no GUI IPC socket is listening, it automatically falls back to spawning an
+  isolated headless `kicad-cli api-server` (auto-discovering `kicad-cli` from
+  standard Windows/macOS install paths or `PATH`) and cleans it up on exit.
+- If a running GUI responds with KiCad 10 or older, connection fails closed
+  instead of silently falling back to headless mode.
+
+**Default (zero arguments, read/write):**
+
+```json
+{
+  "mcpServers": {
+    "kicad": {
+      "command": "/path/to/kicad-mcp"
+    }
+  }
+}
+```
+
+**Read-only review:**
 
 ```json
 {
   "mcpServers": {
     "kicad": {
       "command": "/path/to/kicad-mcp",
-      "args": [
-        "--headless",
-        "--kicad-cli",
-        "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
-        "--allow-writes"
-      ]
+      "args": ["--read-only"]
     }
   }
 }
 ```
 
-**Windows (Cursor / Claude Desktop):**
+(On Windows, point `"command"` to `C:\\path\\to\\kicad-mcp.exe`.)
 
-```json
-{
-  "mcpServers": {
-    "kicad": {
-      "command": "C:\\path\\to\\kicad-mcp.exe",
-      "args": [
-        "--headless",
-        "--kicad-cli",
-        "C:\\Program Files\\KiCad\\11.0\\bin\\kicad-cli.exe",
-        "--allow-writes"
-      ]
-    }
-  }
-}
-```
+### Explicit Connection Overrides
 
-When `kicad-cli` is on `PATH` or installed in a standard Windows/macOS location,
-`--kicad-cli` can be omitted for automatic discovery.
+Use these flags or environment variables when you want to pin the backend mode
+or locate a non-standard `kicad-cli` binary:
 
-### Attaching to a Running KiCad GUI
-
-Enable the IPC API in KiCad (**Preferences → Plugins → Enable KiCad API**), omit
-`--headless`, and pass `--socket ipc:///path/to/api.sock` (or set
-`KICAD_API_SOCKET` and `KICAD_API_TOKEN` in the environment).
+- **Force headless mode** (`--headless` or `KICAD_MCP_HEADLESS=1`): always spawn
+  a private `kicad-cli api-server` and never attach to a running GUI
+  (recommended for CI or autonomous background agents).
+- **Custom `kicad-cli` path** (`--kicad-cli <PATH>` or `KICAD_MCP_CLI`):
+  override auto-discovery for headless sessions (used both with `--headless` and
+  on automatic fallback).
+- **Force GUI attach mode** (`--socket <URL_OR_PATH>` or `KICAD_API_SOCKET`,
+  with optional `KICAD_API_TOKEN`): connect strictly to the specified GUI IPC
+  socket without falling back to headless mode.
 
 ### Paths and Headless Exports
 
@@ -105,29 +111,41 @@ Enable the IPC API in KiCad (**Preferences → Plugins → Enable KiCad API**), 
 
 ## Optional KiCad Agent Skill
 
-After configuring the MCP server, install [skills/kicad](skills/kicad) as a
-directory into your client's skills directory. The skill guides design edits,
-read-only reviews, and fabrication checks.
+After configuring the MCP server, install [skills/kicad](skills/kicad) to guide
+design edits, read-only reviews, and fabrication checks.
+
+Install directly with the [`skills`](https://skills.sh) CLI:
+
+```bash
+npx skills add X-dea/kicad-mcp --skill kicad
+```
+
+Pass `--global` to install globally across projects, or `--agent <client>` (for
+example, `claude-code`, `cursor`, or `codex`) to target a specific client.
+
+For manual or offline setup, download `kicad-skill.zip` from
+[GitHub Releases](https://github.com/X-dea/kicad-mcp/releases) or copy
+[skills/kicad](skills/kicad) into your client's skills directory.
 
 Try “Review this KiCad board for fabrication readiness without changing it.”
 
 ## Capabilities
 
-`kicad-mcp` exposes 45 standard tools (plus 3 raw IPC tools when
-`--allow-writes --allow-raw` are both enabled). Tools marked **Write** require
-`--allow-writes`. Use MCP `tools/list` to inspect the exact parameter schemas,
-defaults, and annotations on a running server.
+`kicad-mcp` exposes 45 standard tools (plus 3 raw IPC tools when `--allow-raw`
+is enabled). Tools marked **Write** are blocked when `--read-only` is passed.
+Use MCP `tools/list` to inspect the exact parameter schemas, defaults, and
+annotations on a running server.
 
 ### Session, Documents & Libraries
 
 | Tool              | Access       | Description                                                                                                                                                                      |
 | ----------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `status`          | Read         | Connect to KiCad, ping it, and report server version, proto commit, permissions, and open document count.                                                                        |
-| `open_document`   | Read / Write | Open an existing `.kicad_sch`/`.kicad_pcb` or create a new one in memory (`create: true` requires `--allow-writes`; never overwrites).                                           |
+| `open_document`   | Read / Write | Open an existing `.kicad_sch`/`.kicad_pcb` or create a new one in memory (`create: true` is disabled in `--read-only` mode; never overwrites).                                   |
 | `list_documents`  | Read         | List open schematic and PCB documents with their session handles.                                                                                                                |
 | `save_document`   | Write        | Save an open document to disk.                                                                                                                                                   |
 | `revert_document` | Write        | Revert a document to its last saved state on disk, discarding unsaved edits.                                                                                                     |
-| `close_document`  | Read / Write | Close an open document and release its handle (requires `--allow-writes` when attached to a GUI).                                                                                |
+| `close_document`  | Read / Write | Close an open document and release its handle (disabled in `--read-only` mode when attached to a GUI).                                                                           |
 | `get_items`       | Read         | Read schematic or PCB items as protobuf JSON, filtered by object `types` or exact `ids`.                                                                                         |
 | `update_items`    | Write        | Update items by UUID. Edit PCB fields through their parent footprint. Recheck every target after a failed batch.                                                                 |
 | `delete_items`    | Write        | Delete explicitly listed item UUIDs after verifying all exist.                                                                                                                   |
@@ -178,9 +196,10 @@ defaults, and annotations on a running server.
 | `pcb_audit_geometry`    | Read   | Audit routing, keepouts, mounting holes, planes, and silkscreen. Set `require_routing: true` to require a track or arc.  |
 | `pcb_export`            | Write  | Export SVG, 2D PNG, 3D top/bottom PNG renders, Gerbers, Excellon drill, pick-and-place CSV, or 3D STEP.                  |
 
-### Raw IPC Escape Hatch (`--allow-writes --allow-raw`)
+### Raw IPC Escape Hatch (`--allow-raw`)
 
-Registered only when both `--allow-writes` and `--allow-raw` are passed.
+Registered only when `--allow-raw` is passed (cannot be combined with
+`--read-only`).
 
 | Tool           | Access | Description                                                                             |
 | -------------- | ------ | --------------------------------------------------------------------------------------- |
@@ -206,7 +225,9 @@ Generate API documentation locally with
 See [AGENTS.md](AGENTS.md#architecture-and-dependencies) for the workspace
 architecture, repository conventions, and live KiCad test instructions. The
 [CI workflow](.github/workflows/ci.yml) defines verification commands and
-platform coverage.
+platform coverage, and the [release workflow](.github/workflows/release.yml)
+builds and publishes prebuilt binaries and `kicad-skill.zip` to GitHub Releases
+when a matching `vX.Y.Z` tag is pushed.
 
 ## Licensing
 
@@ -217,5 +238,3 @@ platform coverage.
 - `crates/kicad-ipc-proto/proto/` bundles upstream KiCad IPC API `.proto`
   definitions, which retain their upstream licenses (`GPL-3.0-or-later`, with
   selected MIT-licensed library and variant protos).
-- Redistributed binaries and crates linking `kicad-ipc-proto` include both
-  license texts as `LICENSE` and `LICENSE.GPLv3`.

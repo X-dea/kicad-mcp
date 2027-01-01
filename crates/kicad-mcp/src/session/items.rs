@@ -703,11 +703,7 @@ mod tests {
 
     #[test]
     fn standalone_pcb_field_stops_the_entire_batch_before_ipc() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("writable session");
+        let mut session = Session::new(crate::Config::default()).expect("writable session");
         let doc = DocumentSpecifier {
             r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
             ..Default::default()
@@ -728,11 +724,7 @@ mod tests {
 
     #[test]
     fn update_items_rejects_empty_batch_blank_uuid_and_duplicate_uuid() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create session");
+        let mut session = Session::new(crate::Config::default()).expect("create session");
         let doc = DocumentSpecifier {
             r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
             ..Default::default()
@@ -800,11 +792,7 @@ mod tests {
 
     #[test]
     fn delete_items_rejects_blank_ids_before_ipc() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create session");
+        let mut session = Session::new(crate::Config::default()).expect("create session");
         let doc = DocumentSpecifier {
             r#type: proto::kiapi::common::types::DocumentType::DoctypePcb as i32,
             ..Default::default()

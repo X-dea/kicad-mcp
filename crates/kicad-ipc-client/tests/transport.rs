@@ -137,6 +137,7 @@ fn typed_envelopes_preserve_client_name_and_learn_instance_token() {
 
     let mut client =
         Client::connect(&url, "test-client", "", Duration::from_secs(2)).expect("connect");
+    assert!(!client.is_headless());
     client.ping().expect("ping");
     assert_eq!(client.version().expect("version").major, 11);
     responder.join().expect("responder finished");

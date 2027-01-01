@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, builder::BoolishValueParser};
 
 /// Command-line and environment configuration for the `kicad-mcp` stdio server.
 #[derive(Debug, Clone, Parser)]
@@ -12,28 +12,31 @@ use clap::Parser;
     about = "Local stdio MCP server for KiCad (IPC API, ERC/DRC, and DFM geometry auditing)"
 )]
 pub struct Config {
-    /// Launch and own a private headless `kicad-cli api-server` subprocess.
-    #[arg(long, env = "KICAD_MCP_HEADLESS", conflicts_with = "socket")]
+    /// Force launching a private headless `kicad-cli api-server` subprocess
+    /// instead of probing for a running KiCad GUI first.
+    #[arg(long, env = "KICAD_MCP_HEADLESS", value_parser = BoolishValueParser::new())]
     pub headless: bool,
 
-    /// Explicit `kicad-cli` executable path (used with `--headless`).
+    /// Explicit `kicad-cli` executable path used when launching headless
+    /// sessions (either with `--headless` or on automatic fallback).
     #[arg(long, env = "KICAD_MCP_CLI")]
     pub kicad_cli: Option<PathBuf>,
 
-    /// Existing KiCad GUI IPC socket URL or path. Defaults to
-    /// `KICAD_API_SOCKET` (read by `kicad-ipc-client`) or the platform default
-    /// socket path when `--headless` is not set.
+    /// Explicit KiCad GUI IPC socket URL or path. Forces attach mode without
+    /// falling back to headless. Setting `KICAD_API_SOCKET` also forces attach
+    /// mode; otherwise `kicad-mcp` attaches to the default GUI socket when
+    /// available and falls back to headless mode.
     #[arg(long)]
     pub socket: Option<String>,
 
-    /// Permit creating, modifying, deleting, saving, and exporting files or
-    /// design items. Defaults to read-only mode.
-    #[arg(long)]
-    pub allow_writes: bool,
+    /// Disable creating, modifying, deleting, saving, and exporting files or
+    /// design items. Writes are enabled by default.
+    #[arg(long, env = "KICAD_MCP_READ_ONLY", value_parser = BoolishValueParser::new())]
+    pub read_only: bool,
 
     /// Enable verified `raw_ipc` commands across the entire KiCad session.
-    /// Requires `--allow-writes`.
-    #[arg(long, requires = "allow_writes")]
+    /// Cannot be combined with `--read-only`.
+    #[arg(long)]
     pub allow_raw: bool,
 
     /// Send, receive, and headless startup timeout in milliseconds.
@@ -56,7 +59,7 @@ impl Default for Config {
             headless: false,
             kicad_cli: None,
             socket: None,
-            allow_writes: false,
+            read_only: false,
             allow_raw: false,
             timeout_ms: 10_000,
             log_level: "info".to_owned(),

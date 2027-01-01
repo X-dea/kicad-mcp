@@ -19,7 +19,6 @@ async fn footprint_attributes_safe_sync_netclass_assignments_and_whole_board_zon
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     LiveMcpClient::run(&project_dir, &args, verify_pcb_rules_and_zones).await;
     LiveMcpClient::run(&project_dir, &args, verify_saved_netclasses).await;

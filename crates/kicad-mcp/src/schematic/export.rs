@@ -115,7 +115,7 @@ impl Session {
         let doc = self.require_document(&handle, DocumentType::DoctypeSchematic)?;
         let resolved = self.resolve_doc_path(&doc, &output_path)?;
         let target_kind = resolve_schematic_export_target(format, &output_path, &resolved)?;
-        if self.config().headless
+        if self.is_headless()
             && matches!(
                 format,
                 SchematicExportFormat::NetlistXml | SchematicExportFormat::NetlistSexpr
@@ -240,11 +240,7 @@ mod tests {
 
     #[test]
     fn sch_export_rejects_bom_options_on_non_bom_formats_and_blank_preset() {
-        let mut session = Session::new(Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("writable session");
+        let mut session = Session::new(Config::default()).expect("writable session");
         let err = session
             .sch_export(SchematicExportRequest {
                 handle: "1".into(),
@@ -278,11 +274,7 @@ mod tests {
     #[test]
     fn sch_export_rejects_svg_file_path_and_directory_for_file_format() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut session = Session::new(Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("writable session");
+        let mut session = Session::new(Config::default()).expect("writable session");
         let handle = session
             .remember(DocumentSpecifier {
                 r#type: DocumentType::DoctypeSchematic as i32,

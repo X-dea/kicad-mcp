@@ -18,7 +18,6 @@ async fn schematic_bom_pdf_native_keepouts_and_stackup_geometry_audits_work_live
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     let dir_clone = project_dir.clone();
     LiveMcpClient::run(&project_dir, &args, move |client| {

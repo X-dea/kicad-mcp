@@ -653,11 +653,7 @@ mod tests {
 
     #[test]
     fn pcb_place_footprints_rejects_duplicate_references_before_ipc() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(crate::Config::default()).expect("create writable session");
         let mk = |reference: &str| PlaceFootprintSpec {
             library_id: "MountingHole:MountingHole_3.2mm_M3".into(),
             x_mm: 10.0,
@@ -742,11 +738,7 @@ mod tests {
 
     #[test]
     fn pcb_flip_items_rejects_blank_uuids_before_ipc() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(crate::Config::default()).expect("create writable session");
         let board = proto::kiapi::common::types::DocumentSpecifier {
             r#type: DocumentType::DoctypePcb as i32,
             ..Default::default()

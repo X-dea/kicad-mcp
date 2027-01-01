@@ -152,9 +152,9 @@ Dependencies point strictly to lower-numbered layers, enforced by
 
 - **Non-test code never panics.** Library crates return typed `thiserror`
   errors; `kicad-mcp` reports startup and tool failures through `Result`.
-- **Fail closed.** Deny mutating and raw-IPC operations unless explicitly
-  enabled, and reject unknown inputs, unverified dynamic commands, invalid
-  coordinates, and unsupported KiCad versions.
+- **Fail closed.** Deny raw-IPC operations unless explicitly enabled, enforce
+  `--read-only` when set, and reject unknown inputs, unverified dynamic
+  commands, invalid coordinates, and unsupported KiCad versions.
 - Represent anything a caller may branch on as a variant or structured field.
   Reserve free-form strings for diagnostics.
 - Fix lint violations and delete dead code. Scope unavoidable exceptions

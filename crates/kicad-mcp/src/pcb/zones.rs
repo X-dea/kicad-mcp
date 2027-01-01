@@ -692,11 +692,7 @@ mod tests {
 
     #[test]
     fn pcb_add_zone_validates_zone_parameters_before_touching_kicad() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(crate::Config::default()).expect("create writable session");
         let err = session
             .pcb_add_zone(ZoneRequest {
                 handle: "1".into(),
@@ -744,11 +740,7 @@ mod tests {
 
     #[test]
     fn pcb_add_keepout_rejects_empty_restrictions_and_missing_geometry_before_ipc() {
-        let mut session = Session::new(crate::Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(crate::Config::default()).expect("create writable session");
 
         let no_rules = session
             .pcb_add_keepout(KeepoutZoneRequest {

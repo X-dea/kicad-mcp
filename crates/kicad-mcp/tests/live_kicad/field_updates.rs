@@ -13,7 +13,6 @@ async fn invalid_field_batches_leave_text_untouched_and_report_field_angles() {
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     LiveMcpClient::run(tmp.path(), &args, verify_field_updates).await;
 }

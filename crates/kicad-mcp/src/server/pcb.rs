@@ -140,7 +140,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Update PCB DRC minimum constraints, netclasses, and net assignments. Prefer `net_class_assignments` for single nets (defaults to persistent escaped patterns and auto-resolves bare names like `DP` to `/DP` on the board); use `net_class_patterns` for wildcard/regex rules. Explicit `mode: \"direct\"` supports multiple classes but schematic checks can replace them. Requires --allow-writes.",
+        description = "Update PCB DRC minimum constraints, netclasses, and net assignments. Prefer `net_class_assignments` for single nets (defaults to persistent escaped patterns and auto-resolves bare names like `DP` to `/DP` on the board); use `net_class_patterns` for wildcard/regex rules. Explicit `mode: \"direct\"` supports multiple classes but schematic checks can replace them.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -155,7 +155,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Configure PCB copper layer count (even `2..=32`) and optionally replace all enabled non-copper layers. Disabling any layer permanently deletes items on removed layers; omit `non_copper_layers` to preserve them. Requires --allow-writes.",
+        description = "Configure PCB copper layer count (even `2..=32`) and optionally replace all enabled non-copper layers. Disabling any layer permanently deletes items on removed layers; omit `non_copper_layers` to preserve them.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -170,7 +170,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Forward-annotate the PCB directly from an open schematic in the same project (no `.net` file required; preserves extra board footprints unless `delete_extra_footprints: true`). Requires --allow-writes.",
+        description = "Forward-annotate the PCB directly from an open schematic in the same project (no `.net` file required; preserves extra board footprints unless `delete_extra_footprints: true`).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -185,7 +185,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place library footprints on BL_F_Cu or BL_B_Cu. Returns summaries with transformed pads. Rollback is best effort and skipped when the write outcome is uncertain. Requires --allow-writes.",
+        description = "Batch-place library footprints on BL_F_Cu or BL_B_Cu. Returns summaries with transformed pads. Rollback is best effort and skipped when the write outcome is uncertain.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -203,7 +203,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Move or rotate footprints with children, edit attributes, and adjust Reference/Value position and visibility. Returns live field angles. Requires --allow-writes.",
+        description = "Move or rotate footprints with children, edit attributes, and adjust Reference/Value position and visibility. Returns live field angles.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -219,7 +219,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Flip board items (e.g. footprints) to the opposite side via KiCad FlipItems. Requires --allow-writes.",
+        description = "Flip board items (e.g. footprints) to the opposite side via KiCad FlipItems.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -234,7 +234,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Route copper track segments or polylines (`points_mm` with optional 45° `miter_mm`) atomically. Requires --allow-writes.",
+        description = "Route copper track segments or polylines (`points_mm` with optional 45° `miter_mm`) atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -247,7 +247,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Route an edge-coupled differential pair along centerline waypoints (optional 45° `miter_mm`) with optional 45° octilinear pad fan-in/fan-out, reporting lengths and skew. Requires --allow-writes.",
+        description = "Route an edge-coupled differential pair along centerline waypoints (optional 45° `miter_mm`) with optional 45° octilinear pad fan-in/fan-out, reporting lengths and skew.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -262,7 +262,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Place through-hole copper vias atomically on the PCB. Requires --allow-writes.",
+        description = "Place through-hole copper vias atomically on the PCB.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -275,7 +275,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add a copper pour zone (rectangle, polygon, or omit geometry to pour over the full board bounding box; KiCad clips filled copper to Edge.Cuts) with thermal relief and optional refill. Requires --allow-writes.",
+        description = "Add a copper pour zone (rectangle, polygon, or omit geometry to pour over the full board bounding box; KiCad clips filled copper to Edge.Cuts) with thermal relief and optional refill.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -287,7 +287,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add a native KiCad rule-area / keepout zone (`ZT_RULE_AREA`, rectangle or polygon) on specified copper layers (or all enabled copper layers when `layers` is omitted) to block copper pours, vias, tracks, pads, or footprints (e.g. RF antenna keepouts). Refills copper zones by default. Requires --allow-writes.",
+        description = "Add a native KiCad rule-area / keepout zone (`ZT_RULE_AREA`, rectangle or polygon) on specified copper layers (or all enabled copper layers when `layers` is omitted) to block copper pours, vias, tracks, pads, or footprints (e.g. RF antenna keepouts). Refills copper zones by default.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -302,7 +302,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Refill all copper pour zones on the PCB and wait for completion. Requires --allow-writes.",
+        description = "Refill all copper pour zones on the PCB and wait for completion.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -315,7 +315,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add a rectangular (optional `corner_radius_mm`) or polygonal board outline on BL_Edge_Cuts. Requires --allow-writes.",
+        description = "Add a rectangular (optional `corner_radius_mm`) or polygonal board outline on BL_Edge_Cuts.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -330,7 +330,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add one or more silkscreen, fab, or copper text labels atomically on the PCB. Requires --allow-writes.",
+        description = "Add one or more silkscreen, fab, or copper text labels atomically on the PCB.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -365,7 +365,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Export PCB artifacts relative to the project directory (not server cwd): svg/png (file; 2D plot, optional `dpi` and `side` where `top`/`bottom`/`all` include all copper layers and `top_only`/`bottom_only` plot single-side copper, or explicit `layers`), render_top/render_bottom (file; 3D PNG), gerbers/drill (dir), position (CSV file), or step (file). Save first with `save_document` in headless mode. Requires --allow-writes.",
+        description = "Export PCB artifacts relative to the project directory (not server cwd): svg/png (file; 2D plot, optional `dpi` and `side` where `top`/`bottom`/`all` include all copper layers and `top_only`/`bottom_only` plot single-side copper, or explicit `layers`), render_top/render_bottom (file; 3D PNG), gerbers/drill (dir), position (CSV file), or step (file). Save first with `save_document` in headless mode.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

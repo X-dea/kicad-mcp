@@ -17,7 +17,6 @@ async fn batched_placement_polylines_inset_zones_rules_ratsnest_and_png_renders_
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     let dir_clone = project_dir.clone();
     LiveMcpClient::run(&project_dir, &args, move |client| {

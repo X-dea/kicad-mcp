@@ -385,11 +385,7 @@ mod tests {
 
     #[test]
     fn pcb_export_rejects_layers_on_unsupported_formats_and_empty_layers() {
-        let mut session = Session::new(Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(Config::default()).expect("create writable session");
         let base = |format, layers| PcbExportRequest {
             handle: "1".into(),
             output_path: "out/artifact".into(),
@@ -425,11 +421,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let existing_file = dir.path().join("already.txt");
         fs::write(&existing_file, b"hi").expect("write existing file");
-        let mut session = Session::new(Config {
-            allow_writes: true,
-            ..Default::default()
-        })
-        .expect("create writable session");
+        let mut session = Session::new(Config::default()).expect("create writable session");
         let handle = session
             .remember(DocumentSpecifier {
                 r#type: DocumentType::DoctypePcb as i32,

@@ -31,7 +31,7 @@ struct OpenDocumentParams {
     /// Document kind: `schematic` or `pcb` (inferred from extension if
     /// omitted).
     kind: Option<DocumentKind>,
-    /// Create new document in memory (requires `--allow-writes`; never
+    /// Create new document in memory (disabled in `--read-only` mode; never
     /// overwrites).
     #[serde(default)]
     create: bool,
@@ -181,7 +181,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Open an existing schematic/PCB or create a new one in memory and return its session handle. Creation requires --allow-writes and never overwrites existing files.",
+        description = "Open an existing schematic/PCB or create a new one in memory and return its session handle. Creation is disabled in --read-only mode and never overwrites existing files.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -202,7 +202,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Save a document to disk. Requires --allow-writes.",
+        description = "Save a document to disk.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -215,7 +215,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Revert a document to its last saved state on disk, discarding unsaved edits. Requires --allow-writes.",
+        description = "Revert a document to its last saved state on disk, discarding unsaved edits.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -227,7 +227,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Close an open document and release its session handle (plus any sheet-view handles for that schematic). Passing a sheet-view handle from `sch_select_sheet` only releases that view and leaves the underlying schematic open. Required in headless mode before opening a different project; requires --allow-writes when attached to a GUI.",
+        description = "Close an open document and release its session handle (plus any sheet-view handles for that schematic). Passing a sheet-view handle from `sch_select_sheet` only releases that view and leaves the underlying schematic open. Required in headless mode before opening a different project; disabled in --read-only mode when attached to a GUI.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -248,7 +248,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Update items by UUID. Edit PCB fields through their parent footprint. A failed batch can apply some edits. Read back every target before retrying. Requires --allow-writes.",
+        description = "Update items by UUID. Edit PCB fields through their parent footprint. A failed batch can apply some edits. Read back every target before retrying.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -260,7 +260,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Delete explicitly listed item UUIDs after verifying all exist. Requires --allow-writes.",
+        description = "Delete explicitly listed item UUIDs after verifying all exist.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -299,8 +299,7 @@ impl KicadMcpServer {
 
 #[tool_router(router = raw_tools)]
 impl KicadMcpServer {
-    // ── Raw protobuf escape hatch (registered only when --allow-writes
-    // --allow-raw) ─
+    // ── Raw protobuf escape hatch (registered only when --allow-raw) ─────────
 
     #[tool(
         description = "Discover pinned KiCad protobuf message and verified IPC command names.",
@@ -323,7 +322,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Invoke any verified IPC command using strict protobuf JSON (int64 as decimal strings). Requires --allow-writes and --allow-raw.",
+        description = "Invoke any verified IPC command using strict protobuf JSON (int64 as decimal strings). Requires --allow-raw.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

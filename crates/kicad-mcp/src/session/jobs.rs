@@ -191,7 +191,7 @@ impl Session {
         ) -> kicad_ipc_client::Result<RunJobResponse>,
     ) -> Result<(RunJobResponse, T)> {
         let timeout = self.long_op_timeout(Duration::from_secs(60));
-        if !self.config.headless {
+        if !self.is_headless() {
             let prepared = prepare()?;
             let response = self
                 .client()?

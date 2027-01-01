@@ -17,7 +17,6 @@ async fn footprint_embedded_zone_roundtrip_matches_native_placement() {
         "--headless".into(),
         "--kicad-cli".into(),
         kicad_cli().to_string_lossy().into_owned(),
-        "--allow-writes".into(),
     ];
     LiveMcpClient::run(&project_dir, &args, verify_embedded_zone).await;
 }

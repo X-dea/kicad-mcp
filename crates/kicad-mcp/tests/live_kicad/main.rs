@@ -227,3 +227,36 @@ fn normalize_js_numbers(value: &mut Value) {
         _ => {}
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local KiCad 11+ installation"]
+async fn zero_arg_auto_mode_connects_to_gui_or_falls_back_to_headless() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let args: Vec<String> = match env::var("KICAD_MCP_TEST_CLI") {
+        Ok(cli) => vec!["--kicad-cli".into(), cli],
+        Err(_) => Vec::new(),
+    };
+    LiveMcpClient::run(dir.path(), &args, |mut client| async move {
+        let status = client.call_ok("status", json!({})).await;
+        assert_eq!(status["connection_policy"], "auto");
+        assert_eq!(status["writes_enabled"], json!(true));
+        assert_eq!(status["raw_enabled"], json!(false));
+        match status["mode"].as_str() {
+            Some("attach") => {
+                assert!(status.get("fallback_reason").is_none());
+                assert_eq!(status["libraries_loaded"], Value::Null);
+            }
+            Some("headless") => {
+                assert!(
+                    status["fallback_reason"]
+                        .as_str()
+                        .is_some_and(|r| !r.is_empty()),
+                    "auto fallback must report fallback_reason: {status}"
+                );
+                assert_eq!(status["libraries_loaded"], json!(false));
+            }
+            other => panic!("unexpected status mode `{other:?}`: {status}"),
+        }
+    })
+    .await;
+}

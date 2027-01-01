@@ -351,7 +351,11 @@ impl Session {
 
     /// Loads libraries automatically once in headless mode.
     pub(crate) fn ensure_libraries(&mut self) -> Result<()> {
-        if self.config.headless && !self.libraries_loaded {
+        if self.libraries_loaded {
+            return Ok(());
+        }
+        let _ = self.client()?;
+        if self.is_headless() {
             debug!("auto-loading KiCad libraries for headless session");
             let _ = self.load_libraries(60.0, false)?;
         }
