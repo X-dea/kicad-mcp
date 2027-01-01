@@ -15,8 +15,10 @@ exports), paired with native Rust PCB DFM geometry auditing.
   on connect.
 - **Building from source** (only when not using a prebuilt GitHub Release
   binary):
-  - Rust nightly toolchain (configured via
-    [`rust-toolchain.toml`](rust-toolchain.toml)).
+  - Rust stable toolchain (configured via
+    [`rust-toolchain.toml`](rust-toolchain.toml)); code formatting uses
+    `cargo +nightly fmt` for the unstable options in
+    [`rustfmt.toml`](rustfmt.toml).
   - `cmake` and a C/C++ compiler toolchain to build `nng-sys`.
   - `protoc` is vendored automatically via `protoc-bin-vendored` (or set
     `PROTOC` to use a system binary).
