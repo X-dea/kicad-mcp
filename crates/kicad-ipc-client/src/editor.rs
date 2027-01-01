@@ -10,11 +10,12 @@ use proto::kiapi::common::{
         DeleteItems, DeleteItemsResponse, DocumentModifiedState, GetBoundingBox,
         GetBoundingBoxResponse, GetDocumentModifiedState, GetDocumentModifiedStateResponse,
         GetItems, GetItemsById, GetItemsResponse, GetOpenDocuments, GetOpenDocumentsResponse,
-        ItemDeletionStatus, ItemStatus, ItemStatusCode, OpenDocument, OpenDocumentResponse,
-        RevertDocument, SaveDocument, UpdateItems, UpdateItemsResponse,
+        GetPageSettings, ItemDeletionStatus, ItemStatus, ItemStatusCode, OpenDocument,
+        OpenDocumentResponse, RevertDocument, SaveDocument, UpdateItems, UpdateItemsResponse,
     },
     types::{
-        Box2, DocumentSpecifier, DocumentType, ItemHeader, ItemRequestStatus, KiCadObjectType, Kiid,
+        Box2, DocumentSpecifier, DocumentType, ItemHeader, ItemRequestStatus, KiCadObjectType,
+        Kiid, PageSettings,
     },
 };
 
@@ -137,6 +138,14 @@ impl Client {
             mode: BoundingBoxMode::BbmItemOnly as i32,
         })?;
         indexed_geometry("GetBoundingBox", items, reply.items, reply.boxes)
+    }
+
+    /// Reads the page size, orientation, and drawing sheet settings for
+    /// `document`.
+    pub fn page_settings(&mut self, document: &DocumentSpecifier) -> Result<PageSettings> {
+        self.request(&GetPageSettings {
+            document: Some(document.clone()),
+        })
     }
 
     /// Creates one or more items on `document` in a single batch IPC request.

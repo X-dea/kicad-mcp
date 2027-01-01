@@ -90,7 +90,7 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
         .await;
     assert!(list_device["total_matches"].as_u64().expect("list total") > 10);
 
-    let _ = client
+    let placed = client
         .call_ok(
             "sch_place_symbols",
             json!({
@@ -116,9 +116,14 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
             }),
         )
         .await;
+    assert!(placed[0]["ref_pos_mm"]["x_mm"].is_number());
+    assert!(placed[0]["val_pos_mm"]["y_mm"].is_number());
+    let r2_ref_y_before = placed[1]["ref_pos_mm"]["y_mm"]
+        .as_f64()
+        .expect("R2 initial ref_pos_mm.y_mm");
 
     // Move R2 closer and update value using batched sch_move_symbols.
-    let _ = client
+    let moved = client
         .call_ok(
             "sch_move_symbols",
             json!({
@@ -132,6 +137,10 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
             }),
         )
         .await;
+    let r2_ref_y_after = moved[0]["ref_pos_mm"]["y_mm"]
+        .as_f64()
+        .expect("R2 moved ref_pos_mm.y_mm");
+    assert!((r2_ref_y_after - (r2_ref_y_before - 12.7)).abs() < 0.01);
 
     let root_sheet = client
         .call_ok(
@@ -203,6 +212,16 @@ async fn verify_divider(mut client: LiveMcpClient, project_dir: PathBuf) {
         .call_ok("sch_summary", json!({ "handle": sch_handle }))
         .await;
     assert_eq!(sch_summary["symbol_count"], json!(2));
+    assert!(sch_summary.get("page").is_none());
+    assert!(sch_summary.get("symbols").is_none());
+    let root_summary = &sch_summary["sheets"][0];
+    assert_eq!(root_summary["path"], "/");
+    assert_eq!(root_summary["symbol_count"], json!(2));
+    assert!(root_summary["page"]["size"].as_str().is_some());
+    assert!(root_summary["page"]["width_mm"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(root_summary["page"]["height_mm"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(root_summary["symbols"][0]["ref_pos_mm"]["x_mm"].is_number());
+    assert!(root_summary["symbols"][0]["val_pos_mm"]["y_mm"].is_number());
     let nets = client
         .call_ok("sch_netlist", json!({ "handle": sch_handle }))
         .await;

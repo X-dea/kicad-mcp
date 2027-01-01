@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 pub(super) use self::pins::visit_active_pins;
 use self::pins::visit_transformed_pins;
 use crate::{
-    PointMm, Session, kiid_str, rounded_mm, schematic::sch_field_text, session::items_json,
+    PointMm, Session, kiid_str, rounded_mm,
+    schematic::{insert_field_positions, sch_field_text},
+    session::items_json,
 };
 
 mod pins;
@@ -216,6 +218,7 @@ fn summarize_symbol(
         "mirror_x": transform.mirror_x,
         "mirror_y": transform.mirror_y,
     });
+    insert_field_positions(&mut obj, sym);
     if include_pins {
         let mut pins = Vec::new();
         visit_transformed_pins(sym, def, |pin| pins.push(json!(pin)))?;
@@ -518,6 +521,22 @@ mod tests {
         apply_symbol_field_updates(&mut sym, &updates);
 
         assert!(!sym.fields_autoplaced);
+        // Symbol summaries include ref_pos_mm and val_pos_mm when present and
+        // omit them when absent.
+        let summary_with_fields = summarize_symbol(&sym, None, false).expect("summarize symbol");
+        assert_eq!(
+            summary_with_fields["ref_pos_mm"],
+            json!({ "x_mm": 88.9, "y_mm": 59.69 })
+        );
+        assert_eq!(
+            summary_with_fields["val_pos_mm"],
+            json!({ "x_mm": 88.9, "y_mm": 67.31 })
+        );
+        let bare_summary =
+            summarize_symbol(&SchematicSymbolInstance::default(), None, false).expect("bare");
+        assert!(bare_summary.get("ref_pos_mm").is_none());
+        assert!(bare_summary.get("val_pos_mm").is_none());
+
         let ref_field = sym.reference_field.expect("reference_field");
         assert!(!ref_field.allow_auto_place);
         assert!(ref_field.visible);

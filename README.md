@@ -194,7 +194,7 @@ annotations on a running server.
 
 | Tool                    | Access | Description                                                                                                      |
 | ----------------------- | ------ | ---------------------------------------------------------------------------------------------------------------- |
-| `sch_summary`           | Read   | Summarize sheet hierarchy, placed symbols, wire/label/marker counts, and net names.                              |
+| `sch_summary`           | Read   | Summarize per-sheet page size and placed symbols (`sheets[]`), wire/label/marker counts, and net names.          |
 | `sch_select_sheet`      | Read   | Create a session handle scoped to a specific hierarchical sheet.                                                 |
 | `sch_pins`              | Read   | Read placed symbol pins with exact transformed sheet coordinates, electrical types, and orientations.            |
 | `sch_netlist`           | Read   | Read computed nets with sheet paths and `sheets[].pins` in `reference.pin` form (`verbose: true` for raw UUIDs). |

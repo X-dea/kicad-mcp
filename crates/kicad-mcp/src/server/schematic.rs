@@ -119,7 +119,7 @@ struct AddSchematicTextsParams {
 #[tool_router(router = schematic_tools, vis = "pub(super)")]
 impl KicadMcpServer {
     #[tool(
-        description = "Read schematic summary: sheet hierarchy (paths + UUIDs), placed symbols, wire/label/marker counts, and net names.",
+        description = "Read schematic summary: per-sheet entries (`sheets[]` with `path`, `uuids`, `page` size, and `symbols` with field positions), aggregate wire/label/marker counts, and net names. On a `sch_select_sheet` handle, scopes `sheets`, counts, and `nets` to that sheet.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn sch_summary(&self, Parameters(p): Parameters<HandleParams>) -> CallToolResult {
@@ -156,7 +156,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Batch-place library symbols (prefer 1.27 mm grid). Returns summaries with exact pin coordinates. Rollback is best effort and skipped when the write outcome is uncertain.",
+        description = "Batch-place library symbols (prefer 1.27 mm grid). Returns summaries with field positions and exact pin coordinates. Rollback is best effort and skipped when the write outcome is uncertain.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

@@ -43,14 +43,22 @@ Match symbol pins to footprint pads using the datasheet's viewing direction.
 Check reserved pins, boot strap levels under load, and possible backfeed from
 USB or a programmer.
 
-1. Reserve space for fields and labels before wiring. Multi-unit symbols can
-   share a reference in one placement batch when their units differ.
-2. Wire from transformed pin coordinates returned by placement or `sch_pins`.
-   After pin remapping, verify numbers against the physical package.
+1. Plan inside the target sheet's `sch_summary.sheets[].page` bounds (clear of
+   the title block) and leave room for fields (`ref_pos_mm`/`val_pos_mm`) and
+   labels. Multi-unit symbols can share a reference in one batch when their
+   units differ.
+2. Wire from transformed pin coordinates from placement or `sch_pins`
+   (`SPO_LEFT`/`SPO_RIGHT` point into the body, so `SPO_LEFT` pins exit right).
+   Anchor stub local labels at the exact wire tip to avoid
+   `ERCET_UNCONNECTED_WIRE_ENDPOINT`; point text back along the stub for
+   readability. After pin remapping, verify numbers against the physical
+   package.
 3. Compare `sch_netlist` pin membership by sheet instance with the intended
    circuit. A clean ERC cannot detect a valid connection to the wrong net.
-4. Trace `sch_erc` findings to the actual source or load. Use `PWR_FLAG` only
-   for verified sources ERC cannot infer, such as a passive supply connector.
+4. Trace `sch_erc` findings to the actual source or load. Never put a no-connect
+   (`X`) on stacked pins sharing one coordinate (`ERCET_NOCONNECT_CONNECTED`).
+   Use `PWR_FLAG` only for verified sources ERC cannot infer, such as a passive
+   supply connector.
 
 ## Board setup
 

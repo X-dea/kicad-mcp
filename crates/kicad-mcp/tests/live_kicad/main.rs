@@ -22,6 +22,7 @@ mod board_layout;
 mod divider;
 mod embedded_zone;
 mod field_updates;
+mod hierarchical_summary;
 mod keepouts_bom_and_audits;
 mod mirrored_pins;
 mod pcb_rules_and_zones;
