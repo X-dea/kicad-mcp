@@ -66,3 +66,32 @@ jobs:
           tool: cargo-deny
       - name: cargo deny check
         run: cargo deny --locked check
+
+  npm:
+    name: npm Packaging & Launcher Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Launcher & staging tests
+        run: node --test npm/test/launcher.test.js
+      - name: Dry-run npm pack on staged packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          mkdir -p "${tmp_dir}/bins"
+          touch \
+            "${tmp_dir}/bins/kicad-mcp-x86_64-unknown-linux-gnu" \
+            "${tmp_dir}/bins/kicad-mcp-aarch64-unknown-linux-gnu" \
+            "${tmp_dir}/bins/kicad-mcp-x86_64-pc-windows-msvc.exe" \
+            "${tmp_dir}/bins/kicad-mcp-aarch64-apple-darwin"
+          python3 npm/stage.py \
+            --binaries-dir "${tmp_dir}/bins" \
+            --out-dir "${tmp_dir}/out"
+          for dir in "${tmp_dir}/out"/*/; do
+            npm pack --dry-run "${dir}"
+          done

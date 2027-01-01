@@ -88,6 +88,9 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bin_ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_ext: .exe
@@ -188,6 +191,20 @@ jobs:
           with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
               for path in files:
                   zf.write(path, path.relative_to(root).as_posix())
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum \
+              kicad-mcp-x86_64-unknown-linux-gnu \
+              kicad-mcp-aarch64-unknown-linux-gnu \
+              kicad-mcp-x86_64-pc-windows-msvc.exe \
+              kicad-mcp-aarch64-apple-darwin \
+              kicad-skill.zip \
+              > SHA256SUMS.txt
+          )
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -200,9 +217,11 @@ jobs:
           args=(
             release create "${TAG}"
             dist/kicad-mcp-x86_64-unknown-linux-gnu
+            dist/kicad-mcp-aarch64-unknown-linux-gnu
             dist/kicad-mcp-x86_64-pc-windows-msvc.exe
             dist/kicad-mcp-aarch64-apple-darwin
             dist/kicad-skill.zip
+            dist/SHA256SUMS.txt
             --repo "${REPO}"
             --verify-tag
             --title "${TAG}"
@@ -213,3 +232,85 @@ jobs:
           fi
 
           gh "${args[@]}"
+
+  publish-npm:
+    name: Publish npm Packages
+    needs: [prepare, verify, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Print Node and npm versions
+        run: |
+          node --version
+          npm --version
+      - name: Download release binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Stage npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 npm/stage.py \
+            --binaries-dir dist \
+            --out-dir dist/npm \
+            --version "${VERSION}"
+      - name: Verify npm launcher and staged Linux binary
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node --test npm/test/launcher.test.js
+
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "${smoke_dir}"' EXIT
+          mkdir -p "${smoke_dir}/node_modules/@xdea"
+          cp -r dist/npm/kicad-mcp "${smoke_dir}/node_modules/@xdea/kicad-mcp"
+          cp -r dist/npm/kicad-mcp-linux-x64 "${smoke_dir}/node_modules/@xdea/kicad-mcp-linux-x64"
+
+          reported="$(node "${smoke_dir}/node_modules/@xdea/kicad-mcp/bin/kicad-mcp.js" --version)"
+          echo "Launcher smoke check: ${reported}"
+          case "${reported}" in
+            *"${VERSION}"*) ;;
+            *)
+              echo "Launcher version '${reported}' does not contain expected '${VERSION}'" >&2
+              exit 1
+              ;;
+          esac
+      - name: Publish packages via npm Trusted Publishing
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          dist_tag="latest"
+          if [ "${PRERELEASE}" = "true" ]; then
+            dist_tag="next"
+          fi
+
+          order_file="$(mktemp)"
+          trap 'rm -f "${order_file}"' EXIT
+          node -e 'const fs = require("node:fs"); const data = JSON.parse(fs.readFileSync("dist/npm/publish-order.json", "utf8")); for (const p of data.packages) console.log(`${p.name}\t${p.dir}`);' > "${order_file}"
+
+          while IFS=$'\t' read -r pkg_name pkg_dir; do
+            if npm view "${pkg_name}@${VERSION}" version </dev/null >/dev/null 2>&1; then
+              echo "Skipping ${pkg_name}@${VERSION} (already published)"
+              continue
+            fi
+            echo "Publishing ${pkg_name}@${VERSION} (tag: ${dist_tag})"
+            (
+              cd "dist/npm/${pkg_dir}"
+              npm publish --access public --tag "${dist_tag}" </dev/null
+            )
+          done < "${order_file}"

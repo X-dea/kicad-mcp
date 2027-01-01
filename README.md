@@ -25,6 +25,23 @@ exports), paired with native Rust PCB DFM geometry auditing.
 
 ## Install or Build
 
+### Run via npm / `npx` (Recommended)
+
+Prebuilt binaries for Linux (`x64` / `arm64`, glibc), Windows (`x64`), and macOS
+(`arm64`) are published to npm as `@xdea/kicad-mcp` (Node.js 18+):
+
+```bash
+npx -y @xdea/kicad-mcp --version
+```
+
+Or install globally so `kicad-mcp` is on your `PATH`:
+
+```bash
+npm install -g @xdea/kicad-mcp
+```
+
+### Standalone Binary or Build from Source
+
 Download a prebuilt binary from
 [GitHub Releases](https://github.com/X-dea/kicad-mcp/releases), or build from
 source:
@@ -34,7 +51,9 @@ cargo build --release --locked -p kicad-mcp
 ```
 
 The compiled executable is placed at `target/release/kicad-mcp`
-(`target\release\kicad-mcp.exe` on Windows).
+(`target\release\kicad-mcp.exe` on Windows). On macOS, binaries downloaded
+directly through a browser may need `xattr -d com.apple.quarantine <binary>`
+before a GUI MCP client can launch them.
 
 ## MCP Client Configuration
 
@@ -65,7 +84,8 @@ KiCad GUI IPC socket first:
 {
   "mcpServers": {
     "kicad": {
-      "command": "/path/to/kicad-mcp"
+      "command": "npx",
+      "args": ["-y", "@xdea/kicad-mcp"]
     }
   }
 }
@@ -77,14 +97,30 @@ KiCad GUI IPC socket first:
 {
   "mcpServers": {
     "kicad": {
-      "command": "/path/to/kicad-mcp",
+      "command": "npx",
+      "args": ["-y", "@xdea/kicad-mcp", "--read-only"]
+    }
+  }
+}
+```
+
+**Global install or standalone binary:**
+
+```json
+{
+  "mcpServers": {
+    "kicad": {
+      "command": "kicad-mcp",
       "args": ["--read-only"]
     }
   }
 }
 ```
 
-(On Windows, point `"command"` to `C:\\path\\to\\kicad-mcp.exe`.)
+Omit `"args"` for the default read/write mode, and replace `"kicad-mcp"` with
+the full binary path (such as `"/path/to/kicad-mcp"` or
+`"C:\\path\\to\\kicad-mcp.exe"`) when using a standalone GitHub Release or
+source-built binary.
 
 ### Explicit Connection Overrides
 
@@ -228,8 +264,8 @@ See [AGENTS.md](AGENTS.md#architecture-and-dependencies) for the workspace
 architecture, repository conventions, and live KiCad test instructions. The
 [CI workflow](.github/workflows/ci.yml) defines verification commands and
 platform coverage, and the [release workflow](.github/workflows/release.yml)
-builds and publishes prebuilt binaries and `kicad-skill.zip` to GitHub Releases
-when a matching `vX.Y.Z` tag is pushed.
+builds and publishes prebuilt binaries and `kicad-skill.zip` when a matching
+`vX.Y.Z` tag is pushed.
 
 ## Licensing
 
