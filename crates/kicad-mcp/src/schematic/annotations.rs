@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{PointMm, Session, kiid_str, rounded_mm, session::items_json};
+use crate::{PointMm, Session, kiid_str, rounded_mm, session::items_json, text};
 
 /// Schematic wire segment (`start_mm` + `end_mm`) or polyline (`points_mm`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -30,16 +30,13 @@ pub(crate) struct WireSegmentSpec {
     points_mm: Option<Vec<PointMm>>,
 }
 
-/// Horizontal text alignment for schematic annotations.
-#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 enum TextAlign {
-    /// Left-aligned at anchor (default).
     #[default]
     Left,
-    /// Horizontally centered on anchor.
     Center,
-    /// Right-aligned at anchor.
     Right,
 }
 
@@ -53,12 +50,14 @@ impl TextAlign {
     }
 }
 
-/// Schematic free text annotation.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(inline, extend("oneOf" = text::content_choices()))]
 pub(crate) struct SchematicTextSpec {
-    /// Text string.
-    text: String,
+    #[schemars(description = text::TEXT_DESCRIPTION, regex(pattern = text::HAS_CONTENT))]
+    text: Option<String>,
+    #[schemars(description = text::LINES_DESCRIPTION, transform = text::lines_schema)]
+    lines: Option<Vec<String>>,
     /// Anchor X in mm.
     x_mm: f64,
     /// Anchor Y in mm.
@@ -67,7 +66,7 @@ pub(crate) struct SchematicTextSpec {
     size_mm: Option<f64>,
     /// Rotation angle in degrees (default `0`).
     angle_deg: Option<f64>,
-    /// Horizontal alignment: `left`, `center`, or `right` (default `left`).
+    /// Horizontal alignment at the anchor.
     #[serde(default)]
     align: TextAlign,
     /// Bold style (default `false`).
@@ -341,35 +340,7 @@ impl Session {
 
         let mut payloads = Vec::with_capacity(texts.len());
         for spec in texts {
-            ensure!(!spec.text.is_empty(), "schematic text must be non-empty");
-            let size_mm = spec.size_mm.unwrap_or(1.27);
-            ensure!(
-                size_mm.is_finite() && size_mm > 0.0,
-                "size_mm must be positive"
-            );
-            if let Some(deg) = spec.angle_deg {
-                ensure!(deg.is_finite(), "angle_deg must be finite, got {deg}");
-            }
-            let angle = spec
-                .angle_deg
-                .filter(|&a| a != 0.0)
-                .map(|value_degrees| Angle { value_degrees });
-            let item = SchematicText {
-                text: Some(Text {
-                    text: spec.text.clone(),
-                    position: Some(geometry::vector2_mm(spec.x_mm, spec.y_mm)?),
-                    attributes: Some(TextAttributes {
-                        size: Some(geometry::vector2_mm(size_mm, size_mm)?),
-                        angle,
-                        horizontal_alignment: spec.align.to_proto() as i32,
-                        bold: spec.bold.unwrap_or(false),
-                        italic: spec.italic.unwrap_or(false),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let item = build_schematic_text(spec)?;
             payloads.push(Any::from_msg(&item)?);
         }
 
@@ -399,6 +370,43 @@ impl Session {
         }
         Ok(Value::Array(summaries))
     }
+}
+
+fn build_schematic_text(spec: &SchematicTextSpec) -> Result<SchematicText> {
+    let text = text::resolve_content(
+        spec.text.as_deref(),
+        spec.lines.as_deref(),
+        "schematic text",
+    )?;
+    let size_mm = spec.size_mm.unwrap_or(1.27);
+    ensure!(
+        size_mm.is_finite() && size_mm > 0.0,
+        "size_mm must be positive"
+    );
+    if let Some(deg) = spec.angle_deg {
+        ensure!(deg.is_finite(), "angle_deg must be finite, got {deg}");
+    }
+    let angle = spec
+        .angle_deg
+        .filter(|&a| a != 0.0)
+        .map(|value_degrees| Angle { value_degrees });
+    Ok(SchematicText {
+        text: Some(Text {
+            text,
+            position: Some(geometry::vector2_mm(spec.x_mm, spec.y_mm)?),
+            attributes: Some(TextAttributes {
+                size: Some(geometry::vector2_mm(size_mm, size_mm)?),
+                angle,
+                horizontal_alignment: spec.align.to_proto() as i32,
+                bold: spec.bold.unwrap_or(false),
+                italic: spec.italic.unwrap_or(false),
+                multiline: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
 }
 
 fn expand_wire_segments(wire: &WireSegmentSpec) -> Result<Vec<(Vector2, Vector2)>> {
@@ -565,5 +573,46 @@ mod tests {
             ]),
         };
         assert!(expand_wire_segments(&ambiguous).is_err());
+    }
+
+    #[test]
+    fn build_schematic_text_enables_multiline_and_normalizes_line_endings() {
+        let spec = serde_json::from_value(json!({
+            "text": "Line 1\r\nLine 2\rLine 3", "lines": null,
+            "x_mm": 10.16, "y_mm": 20.32, "size_mm": 1.5,
+            "angle_deg": 90.0, "align": "center", "bold": true, "italic": false,
+        }))
+        .expect("schematic text permits a null alternative");
+        let built = build_schematic_text(&spec).expect("valid multiline schematic text");
+        let text = built.text.expect("inner text");
+        assert_eq!(text.text, "Line 1\nLine 2\nLine 3");
+        let attrs = text.attributes.expect("attributes");
+        assert!(attrs.multiline);
+        assert!(attrs.bold);
+        assert!(!attrs.italic);
+        assert_eq!(
+            attrs.horizontal_alignment,
+            HorizontalAlignment::HaCenter as i32
+        );
+        assert_eq!(attrs.angle.expect("angle").value_degrees, 90.0);
+
+        let lines = serde_json::from_value(json!({
+            "text": null, "lines": ["Row 1", "Row 2"], "x_mm": 10.16, "y_mm": 20.32,
+        }))
+        .expect("schematic text also accepts lines alone");
+        let from_lines = build_schematic_text(&lines).expect("valid lines schematic text");
+        assert_eq!(from_lines.text.expect("inner text").text, "Row 1\nRow 2");
+
+        let empty = SchematicTextSpec {
+            text: Some(String::new()),
+            ..spec
+        };
+        assert!(build_schematic_text(&empty).is_err());
+
+        let both = SchematicTextSpec {
+            text: Some("A".into()),
+            ..lines
+        };
+        assert!(build_schematic_text(&both).is_err());
     }
 }

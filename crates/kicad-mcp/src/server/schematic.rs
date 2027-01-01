@@ -109,9 +109,9 @@ struct AddMarkersParams {
 struct AddSchematicTextsParams {
     /// Active schematic handle.
     handle: String,
-    /// Free text annotations to place atomically.
+    #[schemars(length(min = 1))]
     texts: Vec<SchematicTextSpec>,
-    /// Return raw protobuf JSON (default `false`).
+    /// Return raw protobuf JSON.
     #[serde(default)]
     verbose: bool,
 }
@@ -242,7 +242,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add free text annotations or headings onto the schematic sheet atomically.",
+        description = "Add schematic text annotations atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

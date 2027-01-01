@@ -200,6 +200,27 @@ async fn stdio_handshake_exposes_compact_tools_annotations_and_fail_closed_gates
         "opaque array outputSchema boilerplate should not be emitted"
     );
 
+    for name in ["sch_add_texts", "pcb_add_texts"] {
+        let texts = &by_name[name]["inputSchema"]["properties"]["texts"];
+        assert_eq!(texts["minItems"], 1, "{name}");
+        let item = &texts["items"];
+        assert_eq!(item["additionalProperties"], false, "{name}");
+        let lines = &item["properties"]["lines"];
+        assert_eq!(lines["contains"]["minLength"], 1, "{name}");
+        assert_eq!(lines["items"]["not"]["pattern"], r"[\r\n]", "{name}");
+        let choices = item["oneOf"].as_array().expect("inline text choices");
+        assert_eq!(choices.len(), 2);
+        for (field, kind) in [("text", "string"), ("lines", "array")] {
+            assert!(
+                choices.iter().any(|choice| {
+                    choice["required"] == json!([field])
+                        && choice["properties"][field]["type"] == kind
+                }),
+                "{name} must require a non-null {field} in its branch"
+            );
+        }
+    }
+
     // Verify read-only vs mutating MCP ToolAnnotations.
     assert_eq!(
         by_name["status"]["annotations"]["readOnlyHint"],

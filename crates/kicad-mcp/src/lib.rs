@@ -20,6 +20,7 @@ mod pcb;
 mod schematic;
 mod server;
 mod session;
+mod text;
 
 pub use config::Config;
 pub(crate) use coordinates::{PointMm, rounded_mm};

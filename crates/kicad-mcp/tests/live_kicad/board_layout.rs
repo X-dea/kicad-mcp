@@ -884,19 +884,32 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
         2
     );
 
-    // 11b. Verify sch_add_texts persists default left alignment and
-    //      angle_deg on disk, and pcb_add_texts persists silkscreen text.
+    // 11b. Verify sch_add_texts persists default left alignment, angle_deg,
+    //      and multiline text on disk, and pcb_add_texts persists single- and
+    //      multi-line silkscreen text.
     client
         .call_ok(
             "sch_add_texts",
             json!({
                 "handle": sch_handle,
-                "texts": [{
-                    "text": "SCH ROT",
-                    "x_mm": 50.8,
-                    "y_mm": 50.8,
-                    "angle_deg": 90.0,
-                }],
+                "texts": [
+                    {
+                        "text": "SCH ROT",
+                        "x_mm": 50.8,
+                        "y_mm": 50.8,
+                        "angle_deg": 90.0,
+                    },
+                    {
+                        "text": "NOTE LINE 1\r\nNOTE LINE 2",
+                        "x_mm": 55.88,
+                        "y_mm": 50.8,
+                    },
+                    {
+                        "lines": ["SCH ARRAY 1", "SCH ARRAY 2"],
+                        "x_mm": 60.96,
+                        "y_mm": 50.8,
+                    },
+                ],
             }),
         )
         .await;
@@ -912,17 +925,37 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
         sch_txt_snippet.contains("(at 50.8 50.8 90)") && sch_txt_snippet.contains("(justify left)"),
         "sch_add_texts should persist angle_deg and default left align:\n{sch_txt_snippet}"
     );
+    assert!(
+        saved_sch.contains("\"NOTE LINE 1\\nNOTE LINE 2\""),
+        "sch_add_texts should persist multiline text with normalized LF newline"
+    );
+    assert!(
+        saved_sch.contains("\"SCH ARRAY 1\\nSCH ARRAY 2\""),
+        "sch_add_texts should persist `lines` joined with LF newline"
+    );
 
     client
         .call_ok(
             "pcb_add_texts",
             json!({
                 "handle": pcb_handle,
-                "texts": [{
-                    "text": "REV A",
-                    "x_mm": 47.0,
-                    "y_mm": 57.0,
-                }],
+                "texts": [
+                    {
+                        "text": "REV A",
+                        "x_mm": 47.0,
+                        "y_mm": 57.0,
+                    },
+                    {
+                        "text": "PCB LINE 1\r\nPCB LINE 2",
+                        "x_mm": 47.0,
+                        "y_mm": 54.0,
+                    },
+                    {
+                        "lines": ["PCB ARRAY 1", "PCB ARRAY 2"],
+                        "x_mm": 47.0,
+                        "y_mm": 51.0,
+                    },
+                ],
             }),
         )
         .await;
@@ -933,6 +966,14 @@ async fn verify_board_layout(mut client: LiveMcpClient, project_dir: PathBuf) {
     assert!(
         saved_pcb.contains("\"REV A\""),
         "pcb_add_texts should persist REV A to .kicad_pcb"
+    );
+    assert!(
+        saved_pcb.contains("\"PCB LINE 1\\nPCB LINE 2\""),
+        "pcb_add_texts should persist multiline text with normalized LF newline"
+    );
+    assert!(
+        saved_pcb.contains("\"PCB ARRAY 1\\nPCB ARRAY 2\""),
+        "pcb_add_texts should persist `lines` joined with LF newline"
     );
 
     // 12. Footprint-embedded BL_Edge_Cuts milling cutouts do not block

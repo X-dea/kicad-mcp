@@ -105,9 +105,9 @@ struct AddViasParams {
 struct AddBoardTextsParams {
     /// Active PCB handle.
     handle: String,
-    /// Text items to place atomically.
+    #[schemars(length(min = 1))]
     texts: Vec<BoardTextSpec>,
-    /// Return raw protobuf JSON (default `false`).
+    /// Return raw protobuf JSON.
     #[serde(default)]
     verbose: bool,
 }
@@ -330,7 +330,7 @@ impl KicadMcpServer {
     }
 
     #[tool(
-        description = "Add one or more silkscreen, fab, or copper text labels atomically on the PCB.",
+        description = "Add silkscreen, fab or copper text atomically.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

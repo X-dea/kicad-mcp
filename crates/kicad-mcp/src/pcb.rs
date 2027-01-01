@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Session, default_true, kiid_str, rounded_mm, session::items_json};
+use crate::{Session, default_true, kiid_str, rounded_mm, session::items_json, text};
 
 mod audit;
 mod drc;
@@ -49,27 +49,27 @@ pub(crate) use routing::{DiffPairRequest, TrackSpec, ViaSpec};
 pub(crate) use rules::BoardDesignRulesUpdateRequest;
 pub(crate) use zones::{BoardOutlineRequest, KeepoutZoneRequest, ZoneRequest};
 
-/// Silkscreen, fab, or copper text item specification.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(inline, extend("oneOf" = text::content_choices()))]
 pub(crate) struct BoardTextSpec {
-    /// Text string.
-    text: String,
+    #[schemars(description = text::TEXT_DESCRIPTION, regex(pattern = text::HAS_CONTENT))]
+    text: Option<String>,
+    #[schemars(description = text::LINES_DESCRIPTION, transform = text::lines_schema)]
+    lines: Option<Vec<String>>,
     /// Anchor X in mm.
     x_mm: f64,
     /// Anchor Y in mm.
     y_mm: f64,
-    /// Target board layer (default `BL_F_SilkS`).
+    /// Defaults to `BL_F_SilkS`.
     layer: Option<String>,
     /// Character size in mm (default `1.0`).
     size_mm: Option<f64>,
     /// Stroke thickness in mm (default `0.15`).
     thickness_mm: Option<f64>,
-    /// Rotation angle in degrees (default `0`; note KiCad 11.0.0-rc1 IPC
-    /// ignores `PCB_TEXT` angle on `SaveDocument`).
+    /// Degrees (default 0). KiCad 11.0.0-rc1 IPC ignores rotation on save.
     angle_deg: Option<f64>,
-    /// Mirror horizontally (defaults to `true` on back layers, `false` on
-    /// front).
+    /// Mirror horizontally (default true on back layers only).
     mirrored: Option<bool>,
 }
 
@@ -253,39 +253,7 @@ impl Session {
 
         let mut payloads = Vec::with_capacity(texts.len());
         for spec in texts {
-            ensure!(!spec.text.is_empty(), "text must be non-empty");
-            let size_mm = spec.size_mm.unwrap_or(1.0);
-            let thickness_mm = spec.thickness_mm.unwrap_or(0.15);
-            ensure!(
-                size_mm > 0.0 && thickness_mm > 0.0,
-                "size_mm and thickness_mm must be positive"
-            );
-            let layer = parse_board_layer(spec.layer.as_deref().unwrap_or("BL_F_SilkS"))?;
-            if let Some(deg) = spec.angle_deg {
-                ensure!(deg.is_finite(), "angle_deg must be finite, got {deg}");
-            }
-            let angle = spec
-                .angle_deg
-                .filter(|&a| a != 0.0)
-                .map(|value_degrees| Angle { value_degrees });
-            let mirrored = spec.mirrored.unwrap_or_else(|| is_back_layer(layer));
-
-            let item = BoardText {
-                layer: layer as i32,
-                text: Some(Text {
-                    text: spec.text.clone(),
-                    position: Some(geometry::vector2_mm(spec.x_mm, spec.y_mm)?),
-                    attributes: Some(TextAttributes {
-                        size: Some(geometry::vector2_mm(size_mm, size_mm)?),
-                        stroke_width: Some(geometry::distance_mm(thickness_mm)?),
-                        angle,
-                        mirrored,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let item = build_board_text(spec)?;
             payloads.push(Any::from_msg(&item)?);
         }
 
@@ -310,6 +278,43 @@ impl Session {
             .filter(|&layer| is_copper_layer(layer))
             .collect())
     }
+}
+
+fn build_board_text(spec: &BoardTextSpec) -> Result<BoardText> {
+    let text = text::resolve_content(spec.text.as_deref(), spec.lines.as_deref(), "board text")?;
+    let size_mm = spec.size_mm.unwrap_or(1.0);
+    let thickness_mm = spec.thickness_mm.unwrap_or(0.15);
+    ensure!(
+        size_mm.is_finite() && size_mm > 0.0 && thickness_mm.is_finite() && thickness_mm > 0.0,
+        "size_mm and thickness_mm must be positive"
+    );
+    let layer = parse_board_layer(spec.layer.as_deref().unwrap_or("BL_F_SilkS"))?;
+    if let Some(deg) = spec.angle_deg {
+        ensure!(deg.is_finite(), "angle_deg must be finite, got {deg}");
+    }
+    let angle = spec
+        .angle_deg
+        .filter(|&a| a != 0.0)
+        .map(|value_degrees| Angle { value_degrees });
+    let mirrored = spec.mirrored.unwrap_or_else(|| is_back_layer(layer));
+
+    Ok(BoardText {
+        layer: layer as i32,
+        text: Some(Text {
+            text,
+            position: Some(geometry::vector2_mm(spec.x_mm, spec.y_mm)?),
+            attributes: Some(TextAttributes {
+                size: Some(geometry::vector2_mm(size_mm, size_mm)?),
+                stroke_width: Some(geometry::distance_mm(thickness_mm)?),
+                angle,
+                mirrored,
+                multiline: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
 }
 
 fn summarize_board_item(
@@ -904,5 +909,41 @@ mod tests {
         assert!(req.update_footprints);
         assert!(req.update_fields);
         assert!(!req.dry_run);
+    }
+
+    #[test]
+    fn build_board_text_enables_multiline_and_normalizes_line_endings() {
+        let spec = serde_json::from_value(json!({
+            "text": "REV A\r\n2026-01\rLAB", "lines": null,
+            "x_mm": 12.0, "y_mm": 8.5, "layer": "BL_B_SilkS",
+            "size_mm": 1.2, "thickness_mm": 0.18,
+        }))
+        .expect("board text permits a null alternative");
+        let built = build_board_text(&spec).expect("valid multiline board text");
+        assert_eq!(built.layer, BoardLayer::BlBSilkS as i32);
+        let text = built.text.expect("inner text");
+        assert_eq!(text.text, "REV A\n2026-01\nLAB");
+        let attrs = text.attributes.expect("attributes");
+        assert!(attrs.multiline);
+        assert!(attrs.mirrored);
+
+        let lines = serde_json::from_value(json!({
+            "text": null, "lines": ["REV B", "2027-01"], "x_mm": 12.0, "y_mm": 8.5,
+        }))
+        .expect("board text also accepts lines alone");
+        let from_lines = build_board_text(&lines).expect("valid lines board text");
+        assert_eq!(from_lines.text.expect("inner text").text, "REV B\n2027-01");
+
+        let empty = BoardTextSpec {
+            text: Some(String::new()),
+            ..spec
+        };
+        assert!(build_board_text(&empty).is_err());
+
+        let both = BoardTextSpec {
+            text: Some("A".into()),
+            ..lines
+        };
+        assert!(build_board_text(&both).is_err());
     }
 }
